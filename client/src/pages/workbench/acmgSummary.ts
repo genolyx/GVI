@@ -47,6 +47,58 @@ function topSplice(scores: CurationScores): { name: string; value: number } | nu
   return options[0] ?? null;
 }
 
+function codingStart(label: string): number | null {
+  const match = label.match(/c\.(-?\d+)/i);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * PVS1 for a 5′ re-initiation under 10% cites variants before the next methionine.
+ * A protein coordinate from another transcript does not count. HGMD DM? stays in the
+ * catalogue total and is called out separately; it is not pathogenic or likely pathogenic.
+ */
+function upstreamEvidenceSentence(parsed: Parsed): string | null {
+  if (parsed.nmd_escape !== true) return null;
+  if (parsed.met_reinitiation !== true && String(parsed.consequence || "") !== "start_lost") return null;
+  const lost = num(parsed.nmd_escape_truncation_fraction);
+  const nextMet = num(parsed.next_methionine_position);
+  if (lost == null || lost <= 0 || lost > 0.1 || nextMet == null || nextMet <= 1) return null;
+  const limit = (nextMet - 1) * 3 + 1;
+  const hits = parsed.upstream_pathogenic_hits;
+  if (!Array.isArray(hits)) return null;
+  let clinvar = 0;
+  let hgmdDm = 0;
+  let hgmdQuestionable = 0;
+  for (const hit of hits) {
+    if (!hit || typeof hit !== "object") continue;
+    const row = hit as Parsed;
+    const label = String(row.label || "");
+    const start = codingStart(label);
+    if (start == null || start < 1 || start >= limit) continue;
+    const source = String(row.source || "clinvar").toLowerCase();
+    if (source === "hgmd") {
+      if (/DM\?/i.test(label)) hgmdQuestionable += 1;
+      else hgmdDm += 1;
+    } else clinvar += 1;
+  }
+  const plp = clinvar + hgmdDm;
+  const hgmd = hgmdDm + hgmdQuestionable;
+  const all = plp + hgmdQuestionable;
+  if (!all) return null;
+  const head = `NMD is not predicted and ${pct(lost)} of the protein is removed, which is under 10%. `;
+  if (!hgmdQuestionable) {
+    const parts = [clinvar ? `${clinvar} ClinVar` : null, hgmdDm ? `${hgmdDm} HGMD` : null].filter(Boolean);
+    const split = parts.length ? ` (${parts.join(", ")})` : "";
+    return `${head}PVS1 uses ${plp} upstream pathogenic or likely pathogenic variant${plp === 1 ? "" : "s"} before the next methionine${split}.`;
+  }
+  const plpParts = [clinvar ? `${clinvar} ClinVar` : null, hgmdDm ? `${hgmdDm} HGMD` : null].filter(Boolean);
+  const plpSplit = plpParts.length ? ` (${plpParts.join(", ")})` : "";
+  const questionable = `${hgmdQuestionable} HGMD row${hgmdQuestionable === 1 ? " is" : "s are"} DM?`;
+  return `${head}Before the next methionine there are ${all} catalogue variants (${clinvar} ClinVar, ${hgmd} HGMD). PVS1 uses the ${plp} pathogenic or likely pathogenic variant${plp === 1 ? "" : "s"}${plpSplit}; ${questionable}.`;
+}
+
 /** PVS1 for an NMD-escape product under 10% cites the downstream P/LP count. Links stay on the list. */
 function downstreamEvidenceSentence(parsed: Parsed): string | null {
   if (parsed.nmd_escape !== true) return null;
@@ -111,19 +163,41 @@ function populationSentence(af: number | null, kind: "rare" | "common" | "freque
   return `gnomAD allele frequency is ${value}, which is at least 5%.`;
 }
 
+function joinEvidence(parts: string[]): string | null {
+  if (!parts.length) return null;
+  if (parts.length === 1) return `${parts[0]}.`;
+  if (parts.length === 2) return `${parts[0]}, and ${parts[1]}.`;
+  return `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}.`;
+}
+
+/** Cite only the predictors that cleared the same cutoffs the scorer uses. */
 function computationalSentence(doc: CurationDocument, benign: boolean): string | null {
+  const parts: string[] = [];
   const splice = topSplice(doc.scores);
   const cadd = doc.scores.caddPhred;
   const revel = doc.scores.revelScore;
   if (splice && splice.value > 0.5 && !benign) {
-    return `SpliceAI ${splice.name} is ${splice.value.toFixed(2)}, which supports a splice effect.`;
+    parts.push(`SpliceAI ${splice.name} is ${splice.value.toFixed(2)}, which supports a splice effect`);
   }
   if (splice && splice.value > 0 && splice.value < 0.2 && benign) {
-    return `SpliceAI ${splice.name} is ${splice.value.toFixed(2)}, which does not support a splice effect.`;
+    parts.push(`SpliceAI ${splice.name} is ${splice.value.toFixed(2)}, which does not support a splice effect`);
   }
-  if (revel != null && revel > 0) return `REVEL is ${revel.toFixed(3)}.`;
-  if (cadd != null && cadd > 0) return `CADD is ${cadd.toFixed(1)}.`;
-  return null;
+  if (revel != null && revel >= 0.644 && !benign) {
+    parts.push(`REVEL is ${revel.toFixed(3)}, which supports a deleterious effect`);
+  }
+  if (revel != null && revel > 0 && revel < 0.5 && benign) {
+    parts.push(`REVEL is ${revel.toFixed(3)}, which suggests no impact`);
+  }
+  if (cadd != null && cadd >= 25 && !benign) {
+    parts.push(`CADD is ${cadd.toFixed(1)}, which supports a deleterious effect`);
+  }
+  if (cadd != null && cadd > 0 && cadd < 10 && benign) {
+    parts.push(`CADD is ${cadd.toFixed(1)}, which suggests no impact`);
+  }
+  if (!benign && doc.engine.parsedData.metadome_intolerant === true) {
+    parts.push("MetaDome indicates an intolerant residue");
+  }
+  return joinEvidence(parts);
 }
 
 /** One short sentence citing the review finding that satisfied this criterion. */
@@ -133,7 +207,17 @@ export function criterionEvidence(doc: CurationDocument, code: string, rationale
   const fallback = rationale.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 
   if (base === "PVS1" || base === "PM4") {
-    const sentence = (base === "PVS1" ? downstreamEvidenceSentence(parsed) : null) || lossOfFunctionSentence(doc, parsed) || fallback;
+    const lost = num(parsed.nmd_escape_truncation_fraction);
+    const fivePrime =
+      parsed.nmd_escape === true &&
+      (parsed.met_reinitiation === true || String(parsed.consequence || "") === "start_lost") &&
+      lost != null &&
+      lost > 0 &&
+      lost <= 0.1;
+    const sentence =
+      (base === "PVS1" ? upstreamEvidenceSentence(parsed) || downstreamEvidenceSentence(parsed) : null) ||
+      (fivePrime ? null : lossOfFunctionSentence(doc, parsed)) ||
+      fallback;
     const haplo = text(parsed.clingen_haplo_score);
     const clingenReturned = haplo !== "" && haplo.toUpperCase() !== "N/A";
     if (base === "PVS1" && !clingenReturned) {

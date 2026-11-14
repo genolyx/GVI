@@ -107,6 +107,8 @@ export const spliceVizSchema = z
     use_exonization_schematic: bool,
     pre_atg_utr_pseudoexon: bool,
     first_mrna_utr: bool,
+    utr_exon_skip: bool,
+    al_corroboration: str,
     pseudo_after_rank: int,
     pseudoexon_retained_nt: int,
     pseudoexon_insert_nt: int,

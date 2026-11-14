@@ -119,6 +119,44 @@ export function complementAllele(ref: string, alt: string): { ref: string; alt: 
   return { ref: flippedRef, alt: flippedAlt };
 }
 
+/** Forward ref/alt from a VEP `chrom-pos-ref-alt` string at this position. */
+export function vepForwardAllele(
+  vcf: unknown,
+  position: number
+): { ref: string; alt: string } | null {
+  if (typeof vcf !== "string") return null;
+  const parts = vcf.split("-");
+  if (parts.length < 4) return null;
+  const pos = Number(parts[1]);
+  const ref = parts[2]?.trim().toUpperCase() ?? "";
+  const alt = parts.slice(3).join("-").trim().toUpperCase();
+  if (!Number.isInteger(pos) || pos !== position || !ref || !alt || alt.includes(",")) return null;
+  return { ref, alt };
+}
+
+/** Alleles to test against ClinVar: stored bases, then the VEP forward allele, then the minus-strand complement. */
+export function clinvarClaimAlleles(parsed: {
+  ref?: unknown;
+  alt?: unknown;
+  grch38_start?: unknown;
+  vep_vcf_string?: unknown;
+  strand?: unknown;
+}): { ref: string; alt: string }[] {
+  const ref = String(parsed.ref ?? "").trim().toUpperCase();
+  const alt = String(parsed.alt ?? "").trim().toUpperCase();
+  const position = Number(parsed.grch38_start);
+  const out: { ref: string; alt: string }[] = [];
+  const push = (allele: { ref: string; alt: string } | null) => {
+    if (!allele?.ref || !allele.alt) return;
+    if (out.some(row => row.ref === allele.ref && row.alt === allele.alt)) return;
+    out.push(allele);
+  };
+  push(ref && alt ? { ref, alt } : null);
+  push(vepForwardAllele(parsed.vep_vcf_string, position));
+  if (Number(parsed.strand) < 0) push(complementAllele(ref, alt));
+  return out;
+}
+
 /** Check the claimed variation against the local ClinVar VCF. Leave the document alone if the file cannot be read. */
 export async function alignClinvarClaim<T extends CurationDocument>(document: T): Promise<T> {
   const parsed = document.engine.parsedData;
@@ -130,17 +168,23 @@ export async function alignClinvarClaim<T extends CurationDocument>(document: T)
   const alt = String(parsed.alt || "");
   if (!chrom || !Number.isInteger(position) || !ref || !alt) return document;
   const aligned = await alignStoredIndel(chrom, position, ref, alt);
-  let matched: ClinvarRecordLookup = await clinvarRecordAt(chrom, aligned.position, aligned.ref, aligned.alt, "GRCh38");
-  if (!matched.available) return document;
   const strand = Number(parsed.strand ?? document.variant.strand ?? 0);
-  if (!matched.id && strand < 0) {
-    const flipped = complementAllele(aligned.ref, aligned.alt);
-    if (flipped) {
-      const coding = await clinvarRecordAt(chrom, aligned.position, flipped.ref, flipped.alt, "GRCh38");
-      if (!coding.available) return document;
-      if (coding.id) matched = coding;
-    }
+  const candidates = clinvarClaimAlleles({
+    ref: aligned.ref,
+    alt: aligned.alt,
+    grch38_start: aligned.position,
+    vep_vcf_string: parsed.vep_vcf_string,
+    strand,
+  });
+  let sawFile = false;
+  let foreignId: string | null = null;
+  for (const allele of candidates) {
+    const found = await clinvarRecordAt(chrom, aligned.position, allele.ref, allele.alt, "GRCh38");
+    if (!found.available) continue;
+    sawFile = true;
+    if (found.id === claimed && found.significance) return withMatchedClinvarSignificance(document, found.significance);
+    if (found.id && found.id !== claimed) foreignId = found.id;
   }
-  if (matched.id === claimed && matched.significance) return withMatchedClinvarSignificance(document, matched.significance);
-  return withoutUnmatchedClinvar(document, matched.id);
+  if (!sawFile) return document;
+  return withoutUnmatchedClinvar(document, foreignId);
 }

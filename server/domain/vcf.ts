@@ -101,8 +101,10 @@ export function parseVcf(
     const siteQuality = quality && quality !== "." ? Number(quality) : null;
 
     const alternateAlleles = altRaw.split(",");
+    const calledAlleles = alternateAlleles.filter(alt => alt !== "*" && alt !== "<*>");
     for (let altIndex = 0; altIndex < alternateAlleles.length; altIndex += 1) {
       const alt = alternateAlleles[altIndex];
+      if (alt === "*" || alt === "<*>") continue;
       const alternateDepth = Number.isFinite(alleleDepths[altIndex + 1])
         ? alleleDepths[altIndex + 1]
         : null;
@@ -117,9 +119,22 @@ export function parseVcf(
             annotationSource,
             annotationFields,
             annotationSource === "vep" ? info.CSQ : info.ANN,
-            alt
+            ref,
+            alt,
+            calledAlleles.length === 1
           )
         : null;
+      // A second ALT with no annotation of its own used to inherit the other
+      // allele's c. name. Leave it out instead of listing it with an empty HGVS.
+      if (
+        calledAlleles.length > 1 &&
+        functional &&
+        !functional.hgvsC &&
+        !functional.hgvsP &&
+        !functional.consequence
+      ) {
+        continue;
+      }
       const impactValue = String(
         functional?.impact || snpEff?.impact || info.IMPACT || "UNKNOWN"
       ).toUpperCase();

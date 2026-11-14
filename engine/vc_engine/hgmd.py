@@ -20,7 +20,14 @@ from vc_engine.hgvs import (
     _parse_missense_substitution_hgvs_p,
     _protein_position_from_hgvs_label,
 )
-from vc_engine.isoform_map import alias_clause, coding_anchor, protein_anchor, same_residue_on_curated_frame
+from vc_engine.isoform_map import (
+    _allele_nomenclature_aliases_for_hit,
+    _filter_same_nt_alleles_to_curated_cds,
+    _project_allele_to_curated_frame,
+    _synonym_is_same_genomic_snv,
+    protein_anchor,
+    same_residue_on_curated_frame,
+)
 from vc_engine.util import _safe_int_or_none
 
 # In-RAM HGMD positional catalogue. Populated by the app_v11 HGMD mount at
@@ -113,12 +120,50 @@ def _hgmd_strip_redundant_del_dup_bases(hgvs: str) -> str:
     return s
 
 
+# HGMD isoform rows use {GENE}tvN (scn8atv3). ETV1 also ends in TV+digits and is a real gene.
+_HGMD_TV_GENE = re.compile(r"^(.+?)TV\d+$")
+
+
+def _hgmd_gene_symbols_for_index(gene, genename="") -> list:
+    """Symbols that should carry one spreadsheet row.
+
+    ``scn8atv3`` matches ``{gene}tvN``. The suffix is stripped only when
+    ``genename`` contains "transcript variant", which yields both ``SCN8ATV3``
+    and ``SCN8A``. ``ETV1`` stays ``ETV1`` unless that same genename mark is present.
+    """
+    gene_u = str(gene or "").strip().upper()
+    if not gene_u:
+        return []
+    names = [gene_u]
+    try:
+        if pd.isna(genename):
+            return names
+    except (TypeError, ValueError):
+        pass
+    label = str(genename or "").strip().lower()
+    if not label or label in ("nan", "none"):
+        return names
+    if "transcript variant" not in label:
+        return names
+    match = _HGMD_TV_GENE.match(gene_u)
+    if not match:
+        return names
+    base = match.group(1)
+    if base and base not in names:
+        names.append(base)
+    return names
+
+
 def _hgmd_lookup_keys(gene_upper: str, hgvs_raw: str):
     """
     HGMD rows may use 'c.256C>T' or '256C>T'. Match both against query clean_cdot / full c_dot.
     Also matches HGMD's spelled-out del/dup bases ('4273_4274delGT') and length
     suffixes ('1570_1590del21') against the short HGVS form ('4273_4274del',
     '1570_1590del') in either direction.
+
+    Isoform aliasing is not done here. The mount passes each symbol from
+    ``_hgmd_gene_symbols_for_index`` so a ``tvN`` row is keyed under the HGNC
+    base gene only when its genename marks a transcript variant.
     """
     h = str(hgvs_raw).strip()
     variants = [h]
@@ -126,8 +171,11 @@ def _hgmd_lookup_keys(gene_upper: str, hgvs_raw: str):
     if stripped and stripped != h:
         variants.append(stripped)
 
+    gene_name = str(gene_upper or "").strip().upper()
     out = []
     seen = set()
+    if not gene_name:
+        return out
     for v in variants:
         forms = [v]
         vl = v.lower()
@@ -136,7 +184,7 @@ def _hgmd_lookup_keys(gene_upper: str, hgvs_raw: str):
         elif v and v[0].isdigit():
             forms.append(f"c.{v}")
         for f in forms:
-            k = f"{gene_upper}_{f}"
+            k = f"{gene_name}_{f}"
             if k not in seen:
                 seen.add(k)
                 out.append(k)
@@ -159,10 +207,14 @@ def _hgmd_ordered_candidate_keys(effective_gene_upper: str, c_dot: str, parsed_d
             p.get("refseq", ""),
         )
     )
+    curated_p = str(parsed_data.get("hgvs_p") or "")
     for p in pair_list:
         t = (p.get("hgvs_c") or "").strip()
-        if t and t not in tails_ordered:
-            tails_ordered.append(t)
+        if not t or t in tails_ordered:
+            continue
+        if not _synonym_is_same_genomic_snv(c_dot, curated_p, t, p.get("hgvs_p") or ""):
+            continue
+        tails_ordered.append(t)
 
     extra_tails = [
         str(c_dot or "").strip(),
@@ -244,7 +296,10 @@ def hgmd_protein_label(amino, positions) -> str:
 
 
 def record_hgmd_allele(gene, hgvs_c, protein_positions, tag, disease, pmids, amino="") -> None:
-    """Index one spreadsheet row for alternate-residue lookup. Called at HGMD mount."""
+    """Index one spreadsheet row for alternate-residue lookup. Called at HGMD mount.
+
+    The caller passes each symbol from ``_hgmd_gene_symbols_for_index``.
+    """
     gene_u = str(gene or "").strip().upper()
     shown = _hgmd_display_c(hgvs_c)
     if not gene_u or not shown:
@@ -286,10 +341,11 @@ def hgmd_alternate_residue_hits(gene, c_dot, hgvs_p="", equivalent=None, limit=2
     ``isoform_maps`` add those alternate c. anchors so a neighbor indexed only under
     the other NM is found, and attach an ``also NM:c. / p.`` alias.
 
-    Amino-acid neighbors stay on the curated residue. A protein number that exists
-    only because another isoform counts the same codon differently is not searched
-    as the curated residue. A short-isoform row is kept only when its c. shifts
-    onto the curated codon.
+    Amino-acid neighbors stay on the curated codon (any of its three bases). A
+    short-isoform row is kept only when its c. lands in that codon and its protein
+    index is the residue that isoform expects. Display c./p. are the curated
+    numbering; ``alias`` keeps the native form and other isoforms shifted once
+    from that curated frame.
     """
     gene_u = str(gene or "").strip().upper()
     query = _hgmd_display_c(c_dot)
@@ -307,16 +363,12 @@ def hgmd_alternate_residue_hits(gene, c_dot, hgvs_p="", equivalent=None, limit=2
     sub = _parse_missense_substitution_hgvs_p(hgvs_p)
     aa_pos = sub["pos"] if sub else _protein_position_from_hgvs_label(hgvs_p)
     maps = [m for m in (isoform_maps or []) if isinstance(m, dict)]
-    extra_anchors = set()
     aa_positions = set()
     if isinstance(aa_pos, int) and aa_pos > 0:
         aa_positions.add(aa_pos)
     for item in maps:
-        alt_anchor = coding_anchor(item.get("hgvs_c") or "")
-        if isinstance(alt_anchor, int):
-            extra_anchors.add(alt_anchor)
         # Candidate pool only. same_residue_on_curated_frame still rejects a
-        # remapped number that is not this codon (211 vs 241).
+        # remapped number that is not this codon, or a different reference amino acid.
         delta_aa = item.get("aa_delta")
         if isinstance(aa_pos, int) and isinstance(delta_aa, int):
             shifted = aa_pos + delta_aa
@@ -352,6 +404,10 @@ def hgmd_alternate_residue_hits(gene, c_dot, hgvs_p="", equivalent=None, limit=2
             alias = str(ent.get("alias") or "").strip()
             if alias:
                 packed["alias"] = alias
+            for key in ("display_hgvs_c", "display_hgvs_p", "c_dot_norm"):
+                val = str(ent.get(key) or "").strip()
+                if val:
+                    packed[key] = val
             out.append(packed)
         return out
 
@@ -363,40 +419,63 @@ def hgmd_alternate_residue_hits(gene, c_dot, hgvs_p="", equivalent=None, limit=2
         hgvs_c = ent.get("hgvs_c") or ""
         if any(_same_hgmd_allele(hgvs_c, tail) for tail in tails):
             continue
-        ent_anchor = ent.get("anchor")
-        same_anchor = (
-            anchor is not None
-            and (ent_anchor == anchor or (isinstance(ent_anchor, int) and ent_anchor in extra_anchors))
+        curated_aa = aa_pos if isinstance(aa_pos, int) else protein_anchor(hgvs_p)
+        curated_ref = sub["ref_1"] if sub else None
+        same_anchor = _filter_same_nt_alleles_to_curated_cds(
+            ent, curated_c_pos, maps, curated_ref,
         )
         positions = ent.get("positions") or []
         same_aa = bool(aa_positions) and any(
             isinstance(p, int) and p in aa_positions for p in positions
         )
         if same_aa and maps and not same_residue_on_curated_frame(
-            ent, aa_pos if isinstance(aa_pos, int) else protein_anchor(hgvs_p), curated_c_pos, maps,
+            ent, curated_aa, curated_c_pos, maps, curated_ref_aa=curated_ref,
         ):
             same_aa = False
         clause = ""
+        display_c = ""
+        display_p = ""
         if maps and (same_anchor or same_aa):
-            clause = alias_clause(
+            display_c, display_p, matched = _project_allele_to_curated_frame(
                 hgvs_c,
                 ent.get("amino") or "",
-                ent_anchor if isinstance(ent_anchor, int) else None,
-                curated_refseq,
                 curated_c_pos,
+                curated_aa if isinstance(curated_aa, int) else None,
                 maps,
+                curated_ref_aa=curated_ref,
             )
+            aliases = _allele_nomenclature_aliases_for_hit(
+                hgvs_c,
+                ent.get("amino") or "",
+                display_c,
+                display_p,
+                curated_refseq,
+                maps,
+                native_refseq=str((matched or {}).get("refseq") or ""),
+            )
+            if aliases:
+                clause = "also " + "; ".join(aliases)
         if same_anchor and hgvs_c not in seen_n:
             seen_n.add(hgvs_c)
             row = dict(ent)
             if clause:
                 row["alias"] = clause
+            if display_c and display_c != hgvs_c:
+                row["display_hgvs_c"] = display_c
+            if display_p and display_p != (ent.get("amino") or ""):
+                row["display_hgvs_p"] = display_p
+            row["c_dot_norm"] = display_c or hgvs_c
             nucleotide.append(row)
         if same_aa and hgvs_c not in seen_a:
             seen_a.add(hgvs_c)
             row = dict(ent)
             if clause:
                 row["alias"] = clause
+            if display_c and display_c != hgvs_c:
+                row["display_hgvs_c"] = display_c
+            if display_p and display_p != (ent.get("amino") or ""):
+                row["display_hgvs_p"] = display_p
+            row["c_dot_norm"] = display_c or hgvs_c
             amino.append(row)
     return {
         "nucleotide": _pack(nucleotide),
@@ -485,29 +564,38 @@ def _hgmd_catalogue_hit(gene_u: str, ent, position: int) -> dict:
     }
 
 
+def _hgmd_norms_already_listed(hits) -> set:
+    """Normalized c. values already present as HGMD rows. ClinVar rows do not count."""
+    found = set()
+    for hit in hits or []:
+        if str((hit or {}).get("source") or "").strip().lower() != "hgmd":
+            continue
+        norm = str((hit or {}).get("c_dot_norm") or "").strip()
+        if norm:
+            found.add(norm)
+    return found
+
+
 def _merge_hgmd_positional_hits(hits, effective_gene: str, pos: int, side: str) -> None:
     """Shared body for the upstream / downstream HGMD positional merges.
 
     Append HGMD catalogue rows (local spreadsheet) whose parsed protein position(s)
     lie on the requested side of ``pos`` (exclusive). ``side='upstream'`` keeps
     positions strictly N-terminal (``0 < pi < pos``); ``side='downstream'`` keeps
-    positions strictly C-terminal (``pi > pos``). Dedupes against existing hits by
-    normalized cDNA. Mutates ``hits`` in place.
+    positions strictly C-terminal (``pi > pos``). A ClinVar row for the same c.
+    stays in the list; only a second HGMD row for that c. is skipped.
+    Mutates ``hits`` in place.
     """
     gene_u = (effective_gene or "").strip().upper()
     if pos <= 0 or not gene_u or not GLOBAL_HGMD_POSITIONAL_ENTRIES:
         annotate_plp_hits_with_hgmd_pmids(hits, gene_u)
         return
-    existing_norm = set()
-    for h in hits:
-        n = (h.get("c_dot_norm") or "").strip()
-        if n:
-            existing_norm.add(n)
+    existing_hgmd = _hgmd_norms_already_listed(hits)
     for ent in GLOBAL_HGMD_POSITIONAL_ENTRIES:
         if ent.get("gene") != gene_u:
             continue
         cnorm = (ent.get("c_dot_norm") or "").strip()
-        if cnorm and cnorm in existing_norm:
+        if cnorm and cnorm in existing_hgmd:
             continue
         qualifying = []
         for p in ent.get("positions") or []:
@@ -523,7 +611,7 @@ def _merge_hgmd_positional_hits(hits, effective_gene: str, pos: int, side: str) 
         sort_pos = min(qualifying)
         hits.append(_hgmd_catalogue_hit(gene_u, ent, sort_pos))
         if cnorm:
-            existing_norm.add(cnorm)
+            existing_hgmd.add(cnorm)
     annotate_plp_hits_with_hgmd_pmids(hits, gene_u)
 
 
@@ -541,8 +629,8 @@ def _merge_hgmd_skipped_exon_hits(hits, effective_gene, aa_lo, aa_hi):
     """
     Append HGMD catalogue rows (local spreadsheet) whose parsed protein position(s) fall
     inside the skipped exon's amino-acid range [aa_lo, aa_hi]. Mirrors the upstream /
-    downstream HGMD merge so the skipped-exon P/LP list is not ClinVar-only. Dedupes
-    against existing hits by normalized cDNA. Mutates hits in place.
+    downstream HGMD merge so the region list contains both catalogues. A ClinVar row
+    for the same c. stays; only a second HGMD row for that c. is skipped. Mutates hits.
     """
     if not GLOBAL_HGMD_POSITIONAL_ENTRIES:
         return
@@ -558,16 +646,12 @@ def _merge_hgmd_skipped_exon_hits(hits, effective_gene, aa_lo, aa_hi):
     gene_u = (effective_gene or "").strip().upper()
     if not gene_u:
         return
-    existing_norm = set()
-    for h in hits:
-        n = (h.get("c_dot_norm") or "").strip()
-        if n:
-            existing_norm.add(n)
+    existing_hgmd = _hgmd_norms_already_listed(hits)
     for ent in GLOBAL_HGMD_POSITIONAL_ENTRIES:
         if ent.get("gene") != gene_u:
             continue
         cnorm = (ent.get("c_dot_norm") or "").strip()
-        if cnorm and cnorm in existing_norm:
+        if cnorm and cnorm in existing_hgmd:
             continue
         qualifying = [
             pi
@@ -579,5 +663,5 @@ def _merge_hgmd_skipped_exon_hits(hits, effective_gene, aa_lo, aa_hi):
             continue
         hits.append(_hgmd_catalogue_hit(gene_u, ent, min(qualifying)))
         if cnorm:
-            existing_norm.add(cnorm)
+            existing_hgmd.add(cnorm)
     annotate_plp_hits_with_hgmd_pmids(hits, gene_u)

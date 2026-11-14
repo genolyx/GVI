@@ -20,10 +20,10 @@ declare global {
 }
 
 const SCRIPTS = [
-  "/samvc/splice-viz.js?v=utr-past-stop",
-  "/samvc/junction-align-viz.js?v=base-letters",
-  "/samvc/copy-paste-builder.js",
-  "/samvc/classifier-parsed-panel.js?v=coding-fs-met-blue",
+  "/samvc/splice-viz.js?v=utr-donor-skip",
+  "/samvc/junction-align-viz.js?v=collagen-aa",
+  "/samvc/copy-paste-builder.js?v=gain-math",
+  "/samvc/classifier-parsed-panel.js?v=junction-del-cdot",
 ];
 
 let scriptsPromise: Promise<void> | null = null;

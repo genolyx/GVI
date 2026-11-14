@@ -2,10 +2,22 @@ import { readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+export type DiseasePhenotype = {
+  gene: string;
+  /** OMIM or ORPHA id from phenotype_to_genes.txt. Empty when the row has none. */
+  diseaseId: string;
+  terms: { id: string; name: string }[];
+};
+
 export type HpoIndex = {
   byId: Map<string, Set<string>>;
   labelToId: Map<string, string>;
   labels: { id: string; name: string }[];
+  /** Gene-disease profiles. One gene can have several diseases. */
+  diseasesByGene: Map<string, DiseasePhenotype[]>;
+  /** Gene-disease profiles that list this HPO id. Used as a specificity weight. */
+  termDiseaseCount: Map<string, number>;
+  diseaseProfileCount: number;
 };
 
 export type HpoMatch = {
@@ -37,12 +49,15 @@ export function indexPhenotypeToGenes(text: string): HpoIndex {
   const byId = new Map<string, Set<string>>();
   const labelToId = new Map<string, string>();
   const labels: { id: string; name: string }[] = [];
+  const buckets = new Map<string, { gene: string; diseaseId: string; terms: Map<string, string> }>();
+  const diseasesForTerm = new Map<string, Set<string>>();
   for (const line of text.split("\n")) {
     if (!line || line.startsWith("#") || line.startsWith("hpo_id\t")) continue;
-    const [idRaw, nameRaw, , symbolRaw] = line.split("\t");
-    const id = (idRaw || "").trim().toUpperCase();
-    const name = (nameRaw || "").trim();
-    const symbol = (symbolRaw || "").trim().toUpperCase();
+    const cols = line.split("\t");
+    const id = (cols[0] || "").trim().toUpperCase();
+    const name = (cols[1] || "").trim();
+    const symbol = (cols[3] || "").trim().toUpperCase();
+    const diseaseId = (cols[4] || "").trim();
     if (!id.startsWith("HP:") || !symbol) continue;
     let genes = byId.get(id);
     if (!genes) {
@@ -54,8 +69,41 @@ export function indexPhenotypeToGenes(text: string): HpoIndex {
       }
     }
     genes.add(symbol);
+    const bucketKey = `${symbol}|${diseaseId}`;
+    let bucket = buckets.get(bucketKey);
+    if (!bucket) {
+      bucket = { gene: symbol, diseaseId, terms: new Map() };
+      buckets.set(bucketKey, bucket);
+    }
+    if (!bucket.terms.has(id)) bucket.terms.set(id, name || id);
+    let listed = diseasesForTerm.get(id);
+    if (!listed) {
+      listed = new Set();
+      diseasesForTerm.set(id, listed);
+    }
+    listed.add(bucketKey);
   }
-  return { byId, labelToId, labels };
+  const diseasesByGene = new Map<string, DiseasePhenotype[]>();
+  for (const bucket of buckets.values()) {
+    const profile: DiseasePhenotype = {
+      gene: bucket.gene,
+      diseaseId: bucket.diseaseId,
+      terms: Array.from(bucket.terms, ([termId, termName]) => ({ id: termId, name: termName })),
+    };
+    const list = diseasesByGene.get(bucket.gene);
+    if (list) list.push(profile);
+    else diseasesByGene.set(bucket.gene, [profile]);
+  }
+  const termDiseaseCount = new Map<string, number>();
+  for (const [termId, diseases] of diseasesForTerm) termDiseaseCount.set(termId, diseases.size);
+  return {
+    byId,
+    labelToId,
+    labels,
+    diseasesByGene,
+    termDiseaseCount,
+    diseaseProfileCount: buckets.size,
+  };
 }
 
 function normalizeLabel(value: string): string {

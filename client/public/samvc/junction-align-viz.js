@@ -456,12 +456,33 @@
         return Object.assign({}, track, { bases: cleaned, spans: spans, markers: markers });
     }
 
+    function isProteinTrack(track) {
+        return !!(track && (track.codon_aligned || track.kind === 'protein' || String(track.id || '').indexOf('protein') === 0));
+    }
+
+    function glyAnchorsOnReferenceProtein(payload) {
+        const ref = (payload.tracks || []).find(function (t) { return t.id === 'protein_ref'; });
+        const bases = (ref && ref.bases) || [];
+        if (!bases.length) return null;
+        let n = 0;
+        bases.forEach(function (b) {
+            if (b && b.triplet_role === 'Gly') n += 1;
+        });
+        return n;
+    }
+
     function repairJunctionPayload(payload) {
         const tracks = payload.tracks || [];
+        // Protein rows use amino-acid letters. P, K, and the rest are real residues,
+        // not the reversed-JSON junk this repair removes from splice tracks.
         if (!tracks.some(function (t) {
+            if (isProteinTrack(t)) return false;
             return (t.bases || []).some(function (b) { return b && b.nt && !isDnaBase(b.nt); });
         })) return payload;
-        const repaired = tracks.map(repairJunctionTrack);
+        const repaired = tracks.map(function (track) {
+            if (isProteinTrack(track)) return track;
+            return repairJunctionTrack(track);
+        });
         const ref = repaired.find(function (t) { return t.id === 'reference'; }) || repaired[0];
         const ruler = [];
         (ref.bases || []).forEach(function (b, i) {
@@ -475,6 +496,30 @@
     function openJunctionAlignModal(payload) {
         if (!payload || !payload.eligible) return;
         payload = repairJunctionPayload(payload);
+        if (payload.map_type === 'collagen_gly' && payload.collagen_gly_xy) {
+            const counted = glyAnchorsOnReferenceProtein(payload);
+            if (counted != null) {
+                const tracks = (payload.tracks || []).map(function (track) {
+                    if (!track.summary) return track;
+                    return Object.assign({}, track, {
+                        summary: String(track.summary).replace(
+                            /\d+ native repeat\(s\) in map window/,
+                            counted + ' native repeat(s) in map window',
+                        ),
+                    });
+                });
+                payload = Object.assign({}, payload, {
+                    tracks: tracks,
+                    subtitle: String(payload.subtitle || '').replace(
+                        /\d+ in map window/,
+                        counted + ' in map window',
+                    ),
+                    collagen_gly_xy: Object.assign({}, payload.collagen_gly_xy, {
+                        window_repeat_count: counted,
+                    }),
+                });
+            }
+        }
         ensureModalShell();
         const modal = document.getElementById('junctionAlignModal');
         const bodyEl = document.getElementById('jaModalBody');

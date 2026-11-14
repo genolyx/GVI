@@ -3,10 +3,14 @@ import os from "node:os";
 import path from "node:path";
 
 /** One OMIM phenotype for a gene: disease entry, inheritance, and the OMIM page. */
+export type OmimMode = "AD" | "AR" | "XLD" | "XLR" | "XL";
+
 export type OmimAssociation = {
   omimId: string;
   url: string;
   inheritance: string;
+  /** AD, AR, and X-linked dominant or recessive, kept apart for case ranking. */
+  modes: OmimMode[];
   disease: string;
 };
 
@@ -26,6 +30,24 @@ export function omimCatalogPath(): string {
     (process.env.VC_DATA_ROOT || "").trim() || path.join(os.homedir(), "gvi-data")
   );
   return path.join(root, "reference", "omim", "gold_omim.tsv");
+}
+
+/** AD, AR, X-linked dominant, X-linked recessive, or X-linked when OMIM does not say which. */
+export function omimModes(raw: string): OmimMode[] {
+  const modes: OmimMode[] = [];
+  const add = (mode: OmimMode) => {
+    if (!modes.includes(mode)) modes.push(mode);
+  };
+  for (const part of raw.split(/[;/]/)) {
+    const text = part.trim().replace(/^\?/, "").toLowerCase();
+    if (!text) continue;
+    if (text.startsWith("autosomal recessive") || text === "pseudoautosomal recessive") add("AR");
+    else if (text.startsWith("autosomal dominant") || text === "pseudoautosomal dominant") add("AD");
+    else if (text.includes("x-linked") && text.includes("recessive")) add("XLR");
+    else if (text.includes("x-linked") && text.includes("dominant")) add("XLD");
+    else if (text.includes("x-linked")) add("XL");
+  }
+  return modes;
 }
 
 /** AR, AD, or X-linked. Other OMIM modes are left off the variant table. */
@@ -104,7 +126,8 @@ export function indexOmimTable(text: string): Map<string, OmimAssociation[]> {
     if (!gene || !/^\d+$/.test(omimId)) continue;
     const disease =
       cleanDisease(cells[phenotypeNameAt] || "") || cleanDisease(cells[diseaseNameAt] || "");
-    const inheritance = shortInheritance(cells[inheritanceAt] || "");
+    const rawInheritance = cells[inheritanceAt] || "";
+    const inheritance = shortInheritance(rawInheritance);
     const list = byGene.get(gene) ?? [];
     if (list.some(item => item.omimId === omimId && item.disease === disease && item.inheritance === inheritance)) {
       byGene.set(gene, list);
@@ -114,6 +137,7 @@ export function indexOmimTable(text: string): Map<string, OmimAssociation[]> {
       omimId,
       url: `https://omim.org/entry/${omimId}`,
       inheritance,
+      modes: omimModes(rawInheritance),
       disease,
     });
     byGene.set(gene, list);

@@ -49,9 +49,125 @@
     return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   }
 
+  function scoreNum(value) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function competingSide(pd) {
+    const side = String((pd && pd.spliceai_competing_side) || '').toLowerCase();
+    if (side === 'acceptor' || side === 'donor') return side;
+    const ag = scoreNum(pd && pd.spliceai_ds_ag);
+    const al = scoreNum(pd && pd.spliceai_ds_al);
+    const dg = scoreNum(pd && pd.spliceai_ds_dg);
+    const dl = scoreNum(pd && pd.spliceai_ds_dl);
+    const acc = ag >= 0.5 && al >= 0.5;
+    const don = dg >= 0.5 && dl >= 0.5;
+    if (acc && !don) return 'acceptor';
+    if (don && !acc) return 'donor';
+    if (acc && don) return Math.max(dg, dl) > Math.max(ag, al) ? 'donor' : 'acceptor';
+    return '';
+  }
+
+  function competingSkipBp(pd) {
+    const blobs = [pd.splice_frame_math_exon_skip_ref, pd.splice_frame_math];
+    for (let i = 0; i < blobs.length; i++) {
+      const match = String(blobs[i] || '').match(/Exon\s+\d+\s+length\s+(\d+)\s*bp/i);
+      if (match) return Number(match[1]);
+    }
+    const rank = Number(pd.variant_exon);
+    const rows = Array.isArray(pd.coding_exons) ? pd.coding_exons : [];
+    for (let i = 0; i < rows.length; i++) {
+      if (Number(rows[i].anatomical_rank) === rank && Number(rows[i].length_bp) > 0) {
+        return Number(rows[i].length_bp);
+      }
+    }
+    return null;
+  }
+
+  function competingGainHgvs(pd) {
+    const co = (pd && pd.cryptic_splice_outcome) || {};
+    const raws = [co.fs_ter_str, co.hgvs_p, pd && pd.junction_model_hgvs_p];
+    for (let i = 0; i < raws.length; i++) {
+      let text = String(raws[i] || '').trim();
+      if (!text || text === '?' || text === 'None') continue;
+      if (!/^p\./i.test(text)) text = 'p.' + text;
+      return text;
+    }
+    return '';
+  }
+
+  /** Two Alamut-style lines. Product 1 is the stronger same-side SpliceAI delta. */
+  function competingIsoformBullets(pd) {
+    if (!pd) return [];
+    const side = competingSide(pd);
+    if (side !== 'acceptor' && side !== 'donor') return [];
+    const ag = scoreNum(pd.spliceai_ds_ag);
+    const al = scoreNum(pd.spliceai_ds_al);
+    const dg = scoreNum(pd.spliceai_ds_dg);
+    const dl = scoreNum(pd.spliceai_ds_dl);
+    const strong = side === 'acceptor' ? (ag >= 0.5 && al >= 0.5) : (dg >= 0.5 && dl >= 0.5);
+    if (!pd.spliceai_competing_splice_isoforms && !strong) return [];
+    const gainDs = side === 'acceptor' ? ag : dg;
+    const lossDs = side === 'acceptor' ? al : dl;
+    const gainTag = side === 'acceptor' ? 'AG' : 'DG';
+    const lossTag = side === 'acceptor' ? 'AL' : 'DL';
+    const sideName = side === 'acceptor' ? 'Acceptor' : 'Donor';
+    const bp = competingSkipBp(pd);
+    const lossFrame = bp != null
+      ? (bp % 3 === 0 ? 'in-frame' : 'frameshift')
+      : (pd.splice_is_in_frame ? 'in-frame' : 'frameshift');
+    const lossLine = sideName + ' loss → whole-exon skip — ' + lossFrame + ' (' + lossTag + ' ' + lossDs.toFixed(2) + ')';
+    const co = pd.cryptic_splice_outcome || {};
+    const shiftRaw = co.shift_nt;
+    const shift = shiftRaw == null || shiftRaw === '' || !Number.isFinite(Number(shiftRaw)) ? null : Number(shiftRaw);
+    const resolvedOof = co.in_frame_shift === false;
+    let gainLine;
+    if (shift == null) {
+      gainLine = sideName + ' gain — junction not resolved (' + gainTag + ' ' + gainDs.toFixed(2) + ')';
+    } else {
+      const n = Math.abs(shift);
+      const geom = shift < 0
+        ? '−' + n + ' bp coding / partial exon deletion'
+        : (shift > 0 ? '+' + n + ' bp coding / partial exon insertion' : '0 bp coding');
+      const gainFrame = (n % 3 !== 0 || resolvedOof) ? 'frameshift' : 'in-frame';
+      gainLine = sideName + ' shift (' + geom + ') — ' + gainFrame + ' (' + gainTag + ' ' + gainDs.toFixed(2) + ')';
+    }
+    const hgvs = competingGainHgvs(pd);
+    if (hgvs) gainLine += ' — ' + hgvs;
+    const ordered = lossDs > gainDs + 0.01 ? [lossLine, gainLine] : [gainLine, lossLine];
+    return ordered.map((line, idx) => 'Product ' + (idx + 1) + ': ' + line);
+  }
+
+  function competingIsoformSummaryHtml(pd) {
+    const stored = String((pd && pd.competing_isoform_summary_html) || '').trim();
+    if (stored) return stored;
+    const lines = competingIsoformBullets(pd);
+    if (lines.length < 2) return '';
+    return '<b>Isoform summary</b><br>' + lines.join('<br>');
+  }
+
+  function competingIsoformSummaryPlain(pd) {
+    const html = competingIsoformSummaryHtml(pd);
+    if (!html) return '';
+    return html
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .trim();
+  }
+
   /** Plain-text logic block — same content as the Logic explanation panel. */
   function buildLogicCopyBlock(pd) {
-    return String(pd.logic_explanation_plaintext || '').trim();
+    let text = String((pd && pd.logic_explanation_plaintext) || '').trim();
+    const summary = competingIsoformSummaryPlain(pd);
+    if (summary && !/Isoform summary/i.test(text)) {
+      if (/Splice products\n/.test(text)) {
+        text = text.replace(/Splice products\n/, 'Splice products\n' + summary + '\n\n');
+      } else {
+        text = summary + (text ? '\n\n' + text : '');
+      }
+    }
+    return text;
   }
 
   function buildUniprotCopyLine(pd) {
@@ -231,5 +347,7 @@
     buildLogicCopyBlock,
     buildUniprotCopyLine,
     buildMetadomeCopyLine,
+    competingIsoformSummaryHtml,
+    competingIsoformSummaryPlain,
   };
 })(typeof window !== 'undefined' ? window : this);

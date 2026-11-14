@@ -156,15 +156,54 @@ export function codingChange(hgvs: string): string | null {
   return hgvs;
 }
 
-function pickRow(fields: string[], rows: string[][], alt: string) {
-  const alleleRows = rows.filter(row => named(fields, row, "Allele") === alt);
-  const pool = alleleRows.length ? alleleRows : rows;
+/**
+ * VEP's Allele token is not always the VCF ALT.
+ * An insertion C>CTT is reported as the inserted bases, TT.
+ * A deletion is often reported as "-".
+ */
+export function vepAlleleMatches(ref: string, alt: string, vepAllele: string): boolean {
+  const allele = vepAllele.trim();
+  if (!allele || !alt) return false;
+  if (allele === alt) return true;
+  if (ref && alt.startsWith(ref) && alt.length > ref.length && allele === alt.slice(ref.length)) return true;
+  if (ref && ref.startsWith(alt) && ref.length > alt.length) {
+    const deleted = ref.slice(alt.length);
+    if (allele === "-" || allele === deleted) return true;
+  }
+  return false;
+}
+
+function preferClinicalRow(fields: string[], rows: string[][]) {
   return (
-    pool.find(row => named(fields, row, "MANE_SELECT")) ||
-    pool.find(row => named(fields, row, "CANONICAL").toUpperCase() === "YES") ||
-    pool[0] ||
+    rows.find(row => named(fields, row, "MANE_SELECT")) ||
+    rows.find(row => named(fields, row, "CANONICAL").toUpperCase() === "YES") ||
+    rows[0] ||
     null
   );
+}
+
+function pickRow(fields: string[], rows: string[][], ref: string, alt: string, soleAlt: boolean) {
+  const hasAlleleField = fields.some(field => field.toLowerCase() === "allele");
+  if (!hasAlleleField) return preferClinicalRow(fields, rows);
+  const alleleRows = rows.filter(row => vepAlleleMatches(ref, alt, named(fields, row, "Allele")));
+  if (alleleRows.length) return preferClinicalRow(fields, alleleRows);
+  // One ALT can still use the only annotation when VEP's token is a repeat unit.
+  // A second ALT must not inherit that other allele's HGVS or frequency.
+  if (soleAlt) return preferClinicalRow(fields, rows);
+  return null;
+}
+
+function sharedGene(source: AnnotationSource, fields: string[], rows: string[][]): string | null {
+  const symbols = new Set<string>();
+  for (const row of rows) {
+    const symbol =
+      source === "vep"
+        ? named(fields, row, "SYMBOL")
+        : named(fields, row, "Gene_Name") || named(fields, row, "Gene");
+    if (symbol) symbols.add(symbol);
+  }
+  if (symbols.size !== 1) return null;
+  return [...symbols][0];
 }
 
 /** Read gene, consequence, and gnomAD AF from one INFO CSQ or ANN value. */
@@ -172,12 +211,27 @@ export function annotationFromInfo(
   source: AnnotationSource,
   fields: string[],
   infoValue: string | true | undefined,
-  alt: string
+  ref: string,
+  alt: string,
+  soleAlt = true
 ): ParsedFunctionalAnnotation | null {
   if (typeof infoValue !== "string" || !infoValue || fields.length === 0) return null;
   const rows = infoValue.split(",").map(entry => entry.split("|"));
-  const picked = pickRow(fields, rows, alt);
-  if (!picked) return null;
+  const picked = pickRow(fields, rows, ref, alt, soleAlt);
+  if (!picked) {
+    const gene = sharedGene(source, fields, rows);
+    if (!gene) return null;
+    return {
+      gene,
+      transcript: null,
+      hgvsC: null,
+      hgvsP: null,
+      consequence: null,
+      impact: null,
+      populationAf: null,
+      clinvar: null,
+    };
+  }
   const parsed =
     source === "vep"
       ? {

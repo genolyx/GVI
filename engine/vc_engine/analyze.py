@@ -20,10 +20,17 @@ from flask import Blueprint, request, jsonify
 from flask import jsonify, request
 from google.genai import types
 from vc_engine.allele_norm import align_query_allele
-from vc_engine.clinvar import _clinvar_cdot_label_from_esummary, _clinvar_coding_hgvs_from_hit, _clinvar_display_sig_from_rcv, _clinvar_geneinfo_matches, _clinvar_genomic_hgvs_from_hit, _clinvar_name_change_class, _clinvar_plp_sig_for_deleted_exon, _clinvar_rcv_any_pathogenic_or_likely, _clinvar_rcv_list_from_hit, _clinvar_sig_from_esummary_obj, _clinvar_variant_id_from_hit, _clinvar_variation_uid_for_pubmed_elink, _fetch_clinvar_aliases, _fetch_clinvar_esummary_map, _fetch_myvariant_clinvar_variant_hit, clinvar_allele_search_term, clinvar_allele_search_url, clinvar_portal_url
+from vc_engine.clinvar import _clinvar_cdot_label_from_esummary, _clinvar_coding_hgvs_from_hit, _clinvar_display_sig_from_rcv, _clinvar_geneinfo_matches, _clinvar_genomic_hgvs_from_hit, _clinvar_name_change_class, _clinvar_plp_sig_for_deleted_exon, _clinvar_rcv_any_pathogenic_or_likely, _clinvar_rcv_list_from_hit, _clinvar_region_plp_search_url, _clinvar_sig_from_esummary_obj, _clinvar_variant_id_from_hit, _clinvar_variation_uid_for_pubmed_elink, _fetch_clinvar_aliases, _fetch_clinvar_esummary_map, _fetch_myvariant_clinvar_variant_hit, clinvar_allele_search_term, clinvar_allele_search_url, clinvar_portal_url
 from vc_engine.gnomad_local import apply_local_gnomad, homozygote_count, homozygote_total, local_gnomad_configured
 from vc_engine.hgmd import _hgmd_ordered_candidate_keys, _merge_hgmd_downstream_hits, _merge_hgmd_skipped_exon_hits, _merge_hgmd_upstream_hits, annotate_plp_hits_with_hgmd_pmids, hgmd_alternate_residue_hits
-from vc_engine.isoform_map import also_reported_line, browser_links, build_refseq_isoform_maps
+from vc_engine.isoform_map import (
+    _project_hgvs_p_to_curated_residue,
+    _synonym_c_dots_for_allelic_search,
+    _synonym_is_same_genomic_snv,
+    also_reported_line,
+    browser_links,
+    build_refseq_isoform_maps,
+)
 from vc_engine.lit_index import search_lit_index
 from vc_engine.noncoding import (
     append_noncoding_curation_logic_section,
@@ -44,9 +51,12 @@ from vc_engine.hgvs import (
     _myvariant_c_dot_tail_norm,
     _normalize_dna_hgvs_prefix,
     _parse_missense_substitution_hgvs_p,
+    _pm5_different_missense,
     _protein_position_from_hgvs_label,
+    _is_transcript_accession,
     _vep_hgvs_query,
     format_genomic_hgvs,
+    vep_hgvs_attempt_list,
     rsid_from_vep_hit,
 )
 from vc_engine.myvariant import (
@@ -56,7 +66,7 @@ from vc_engine.myvariant import (
     _resolve_effective_gene_from_vep_symbols,
     revel_score_from_dbnsfp,
 )
-from vc_engine.regions import _downstream_plp_anchor_aa, _downstream_plp_hits_markup, _finalize_downstream_plp_scan_metadata, _finalize_plp_region_links, _finalize_skipped_exon_plp_links, _hydrate_skipped_exon_aa_bounds, _hydrate_splice_excised_region, _hydrate_whole_exon_skip_deleted_coords, _needs_downstream_clinvar_plp, _partial_exon_internal_frameshift, _skipped_exon_aa_range_label, _suppress_skipped_exon_scan_for_exon_internal_frameshift, _skipped_exon_region_context_html, _splice_deleted_coords_complete, _upstream_plp_hits_markup, _whole_exon_skip_modeled
+from vc_engine.regions import _cds_interval_to_genomic, _coding_aa_from_cdot, _downstream_plp_anchor_aa, _downstream_plp_hits_markup, _finalize_downstream_plp_scan_metadata, _finalize_inframe_deleted_plp_links, _finalize_plp_region_links, _finalize_scrambled_plp_scan_metadata, _finalize_skipped_exon_plp_links, _hit_upstream_of_next_met, _hydrate_skipped_exon_aa_bounds, _hydrate_splice_excised_region, _hydrate_whole_exon_skip_deleted_coords, _inframe_deleted_aa_bounds, _inframe_deleted_plp_hits_markup, _needs_downstream_clinvar_plp, _needs_scrambled_region_plp, _partial_exon_internal_frameshift, _scrambled_plp_hits_markup, _scrambled_region_bounds, _skipped_exon_aa_range_label, _suppress_skipped_exon_scan_for_exon_internal_frameshift, _skipped_exon_region_context_html, _splice_deleted_coords_complete, _upstream_plp_hits_markup, _whole_exon_skip_modeled
 from vc_engine.truncation import (
     TRUNC_SEVERE_THRESHOLD,
     apply_nmd_escape_from_coding_exons,
@@ -76,7 +86,7 @@ from vc_engine.truncation import (
     start_loss_fraction_from_next_met,
 )
 from vc_engine.scoring import apply_acmg, apply_clingen_disease_mechanism, apply_rubric
-from vc_engine.splice import SPLICEAI_RECONCILE_MIN, _append_deep_intronic_splice_logic_sections, _append_nmd_escape_clinical_context, _append_splice_product_logic_sections, _append_splice_support_sections, _append_truncation_nmd_sections, _apply_canonical_splice_hgvs_override, _apply_coding_snv_loss_exon_skip, _apply_near_splice_region_context, _apply_early_oof_exon_skip_next_met, _early_oof_next_met_sop_sentence, _apply_exon_skip_truncation_as_primary, _apply_pre_atg_splice_acceptor_context, _apply_pre_atg_splice_donor_context, _build_junction_align_payload, _build_splice_products_panel_html, _build_splice_variant_intro_short, _build_splice_viz_payload, _canonical_splice_junction_from_hgvs, _coding_snv_spliceai_loss_site, _consequence_is_acceptor_splice, _consequence_is_donor_splice, _deep_intronic_signal_label, _defer_whole_exon_skip_to_deep_intronic, _ensure_cds_seq, complete_coding_frameshift_hgvs, append_early_frameshift_next_met_sop, _ensure_coding_exons_for_splice_viz, _stop_lost_cds_and_utr, _ensure_protein_length_from_coding_exons, _ensure_splice_secondary_cryptic_gain, _finalize_splice_report_narratives, _format_whole_exon_skip_hgvs_p, _hit_at_user_splice_junction_locus, _hydrate_exon_skip_truncation_metrics, _junction_align_ruler_ticks, _logic_csq_is_splice_context, _logic_lines_block, _mark_oof_exon_skip_nmd_provisional, _logic_section_text_plain, _logic_should_show_deep_intronic_context, _lookup_clinvar_plp_downstream_of_ptc, _met_reinitiation_applies, _missense_same_codon_different_change, _normalize_to_forward_strand, _oofs_exon_skip_ptc_cds_and_cdna, _reconcile_splice_model_precedence, refresh_pre_atg_deep_intronic_readouts, _resolve_cryptic_splice_outcome, _resolve_exon_internal_cryptic_outcome, _resolve_splice_junction_locus, _same_canonical_splice_junction_locus, _select_splice_coding_exon, _set_spliceai_narrative_sentence, _should_show_spliceai_narrative_in_logic, _splice_cdna_anchor_from_hgvs, _splice_variant_intro_is_complete, _spliceai_exon_skip_takes_precedence_over_weak_cryptic, _refresh_secondary_gain_at_spliceai_dp, _spliceai_scores_4, _spliceai_secondary_acceptor_parallel_exon_skip_math, _spliceai_secondary_donor_parallel_exon_skip_math, _spliceai_variant_locus_string, _stash_transcript_mrna_exon_metadata, _suppress_start_loss_nmd_for_exon_skip_primary, _translate_cds_aas, _whole_exon_skip_primary_resolved, compute_deep_intronic_splice_math, compute_deep_intronic_spliceai_products
+from vc_engine.splice import SPLICEAI_RECONCILE_MIN, _append_deep_intronic_splice_logic_sections, _append_nmd_escape_clinical_context, _append_splice_product_logic_sections, _append_splice_support_sections, _append_truncation_nmd_sections, _apply_canonical_splice_hgvs_override, _apply_coding_snv_loss_exon_skip, _apply_near_splice_region_context, _apply_early_oof_exon_skip_next_met, _early_oof_next_met_sop_sentence, _apply_exon_skip_truncation_as_primary, _apply_pre_atg_splice_acceptor_context, _apply_pre_atg_splice_donor_context, _build_junction_align_payload, _build_splice_products_panel_html, _build_splice_variant_intro_short, _build_splice_viz_payload, _canonical_splice_junction_from_hgvs, _coding_exon_row_is_genomic, _coding_snv_spliceai_loss_site, _consequence_is_acceptor_splice, _consequence_is_donor_splice, _deep_intronic_signal_label, _defer_whole_exon_skip_to_deep_intronic, _ensure_cds_seq, complete_coding_frameshift_hgvs, append_early_frameshift_next_met_sop, _reinitiation_after_aa, _ensure_coding_exons_for_splice_viz, _stop_lost_cds_and_utr, _ensure_protein_length_from_coding_exons, _ensure_splice_secondary_cryptic_gain, _finalize_splice_report_narratives, _format_whole_exon_skip_hgvs_p, _hit_at_user_splice_junction_locus, _hydrate_exon_skip_truncation_metrics, _install_ensembl_genomic_exons, _junction_align_ruler_ticks, _logic_csq_is_splice_context, _logic_lines_block, _mark_oof_exon_skip_nmd_provisional, _logic_section_text_plain, _logic_should_show_deep_intronic_context, _lookup_clinvar_plp_downstream_of_ptc, _met_reinitiation_applies, _missense_same_codon_different_change, _normalize_to_forward_strand, _oofs_exon_skip_ptc_cds_and_cdna, _reconcile_splice_model_precedence, refresh_pre_atg_deep_intronic_readouts, _resolve_cryptic_splice_outcome, _resolve_exon_internal_cryptic_outcome, _resolve_splice_junction_locus, _same_canonical_splice_junction_locus, _select_splice_coding_exon, _set_spliceai_narrative_sentence, _should_show_spliceai_narrative_in_logic, _splice_cdna_anchor_from_hgvs, _splice_variant_intro_is_complete, _spliceai_exon_skip_takes_precedence_over_weak_cryptic, _refresh_secondary_gain_at_spliceai_dp, _spliceai_scores_4, _spliceai_secondary_acceptor_parallel_exon_skip_math, _spliceai_secondary_donor_parallel_exon_skip_math, _spliceai_variant_locus_string, _stash_transcript_mrna_exon_metadata, _suppress_start_loss_nmd_for_exon_skip_primary, _translate_cds_aas, _whole_exon_skip_primary_resolved, compute_deep_intronic_splice_math, compute_deep_intronic_spliceai_products
 from vc_engine.spliceai import _apply_emg_spliceai_ds_only, _apply_emg_spliceai_if_broad_unavailable, _emg_spliceai_ds_snapshot, _ingest_spliceai_broad_json, _refresh_spliceai_in_silico_source
 from vc_engine.state import clingen_db, clingen_gene_lookup
 from vc_engine.uniprot import (
@@ -109,14 +119,97 @@ http_session = None
 client = None
 
 
+def _nm_base_id(tx):
+    s = str(tx or "").strip()
+    if not s:
+        return ""
+    return s.split(".", 1)[0].upper()
+
+
+def _mane_nm_from_vep_field(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    m = re.search(r"((?:NM|NR)_\d+(?:\.\d+)?)", text, re.I)
+    if not m:
+        return ""
+    token = m.group(1)
+    return token[:3].upper() + token[3:]
+
+
+def _compose_mane_role(existing, *extra):
+    parts = []
+    blob = ",".join([str(existing or "")] + [str(x or "") for x in extra])
+    for bit in blob.split(","):
+        bit = bit.strip()
+        if bit and bit not in parts:
+            parts.append(bit)
+    ordered = []
+    for name in ("mane_select", "mane_plus_clinical"):
+        if name in parts:
+            ordered.append(name)
+    for bit in parts:
+        if bit not in ordered:
+            ordered.append(bit)
+    return ",".join(ordered)
+
+
+def _synonym_mane_rank(p):
+    """0 MANE Select, 1 MANE Plus Clinical, 2 everything else."""
+    row = p or {}
+    role = str(row.get("mane_role") or "")
+    if "mane_select" in role:
+        return 0
+    ref = _nm_base_id(row.get("refseq"))
+    if ref and ref == _nm_base_id(row.get("mane_select")):
+        return 0
+    if "mane_plus_clinical" in role:
+        return 1
+    if ref and ref == _nm_base_id(row.get("mane_plus_clinical")):
+        return 1
+    return 2
+
+
+def _stamp_synonym_mane_roles(pairs, mane_select_nm="", mane_plus_nm=""):
+    sel = _nm_base_id(mane_select_nm)
+    plus = _nm_base_id(mane_plus_nm)
+    for p in pairs or []:
+        if not isinstance(p, dict):
+            continue
+        base = _nm_base_id(p.get("refseq"))
+        extra = []
+        if sel and base == sel:
+            extra.append("mane_select")
+        if plus and base == plus:
+            extra.append("mane_plus_clinical")
+        if base and base == _nm_base_id(p.get("mane_select")):
+            extra.append("mane_select")
+        role = _compose_mane_role(p.get("mane_role"), *extra)
+        if role:
+            p["mane_role"] = role
+    return pairs
+
+
+def _upgrade_synonym_row(dst, src):
+    """Fill protein and MANE role a later source has and the stored row lacks."""
+    if not isinstance(dst, dict) or not isinstance(src, dict):
+        return
+    if not str(dst.get("hgvs_p") or "").strip() and str(src.get("hgvs_p") or "").strip():
+        dst["hgvs_p"] = str(src.get("hgvs_p")).strip()
+    role = _compose_mane_role(dst.get("mane_role"), src.get("mane_role"))
+    if role:
+        dst["mane_role"] = role
+    if not str(dst.get("mane_select") or "").strip() and str(src.get("mane_select") or "").strip():
+        dst["mane_select"] = src["mane_select"]
+
+
 def _sort_refseq_synonym_pairs(pairs):
-    """MANE → ClinVar-listed → canonical → user transcript."""
+    """MANE Select → MANE Plus Clinical → ClinVar-listed → canonical → user transcript."""
     def keyfn(p):
-        mane = 0 if (p.get("mane_select") or "").strip() else 1
         cv = 0 if p.get("from_clinvar") else 1
         can = 0 if p.get("canonical") else 1
         usr = 1 if p.get("user_input") else 0
-        return (mane, cv, can, -usr, p.get("refseq", ""))
+        return (_synonym_mane_rank(p), cv, can, -usr, p.get("refseq", ""))
 
     return sorted(pairs, key=keyfn)
 
@@ -129,7 +222,15 @@ def _collect_refseq_nm_synonyms_from_vep_tc(transcript_consequences):
     pairs = []
     tails = []
     seen_full = set()
+    mane_select_nm = ""
+    mane_plus_nm = ""
     for t in transcript_consequences or []:
+        mane_sel = _mane_nm_from_vep_field(t.get("mane_select"))
+        if mane_sel and not mane_select_nm:
+            mane_select_nm = mane_sel
+        plus_nm = _mane_nm_from_vep_field(t.get("mane_plus_clinical"))
+        if plus_nm and not mane_plus_nm:
+            mane_plus_nm = plus_nm
         hx = (t.get("hgvsc") or "").strip()
         if not hx or ":" not in hx:
             continue
@@ -138,7 +239,6 @@ def _collect_refseq_nm_synonyms_from_vep_tc(transcript_consequences):
         right = right.strip()
         right_l = right.lower()
         left_u = left.upper()
-        mane_sel = (t.get("mane_select") or "").strip()
         mane_u = mane_sel.upper()
         # VEP often puts the coding HGVS on an ENST and the RefSeq only in mane_select.
         if mane_u.startswith(("NM_", "NR_")) and not left_u.startswith(("NM_", "NR_")):
@@ -175,22 +275,45 @@ def _collect_refseq_nm_synonyms_from_vep_tc(transcript_consequences):
         if x not in seen_t:
             seen_t.add(x)
             tails_u.append(x)
-    return {"pairs": _sort_refseq_synonym_pairs(pairs), "tails": tails_u}
+    _stamp_synonym_mane_roles(pairs, mane_select_nm, mane_plus_nm)
+    return {
+        "pairs": _sort_refseq_synonym_pairs(pairs),
+        "tails": tails_u,
+        "mane_select_nm": mane_select_nm,
+        "mane_plus_clinical_nm": mane_plus_nm,
+    }
 
 
 def _merge_into_parsed_refseq_synonyms(parsed_data, syn_pack):
     if not syn_pack:
         return
+    if syn_pack.get("mane_select_nm"):
+        parsed_data["mane_select_nm"] = syn_pack["mane_select_nm"]
+    if syn_pack.get("mane_plus_clinical_nm"):
+        parsed_data["mane_plus_clinical_nm"] = syn_pack["mane_plus_clinical_nm"]
     pairs_add = syn_pack.get("pairs") or []
     tails_add = syn_pack.get("tails") or []
-    if pairs_add:
+    if pairs_add or parsed_data.get("mane_select_nm") or parsed_data.get("mane_plus_clinical_nm"):
         cur = list(parsed_data.get("refseq_nm_synonyms") or [])
-        seen = {p.get("full") for p in cur}
+        by_full = {}
+        for row in cur:
+            f = str(row.get("full") or "").replace(" ", "")
+            if f:
+                by_full[f] = row
         for p in pairs_add:
-            f = p.get("full")
-            if f and f not in seen:
-                seen.add(f)
-                cur.append(p)
+            f = str(p.get("full") or "").replace(" ", "")
+            if not f:
+                continue
+            if f in by_full:
+                _upgrade_synonym_row(by_full[f], p)
+                continue
+            by_full[f] = p
+            cur.append(p)
+        _stamp_synonym_mane_roles(
+            cur,
+            parsed_data.get("mane_select_nm") or "",
+            parsed_data.get("mane_plus_clinical_nm") or "",
+        )
         parsed_data["refseq_nm_synonyms"] = _sort_refseq_synonym_pairs(cur)
     if tails_add:
         tails = list(parsed_data.get("refseq_nm_synonym_c_tails") or [])
@@ -202,26 +325,50 @@ def _merge_into_parsed_refseq_synonyms(parsed_data, syn_pack):
         parsed_data["refseq_nm_synonym_c_tails"] = tails
 
 
+_NM_LRG_CODING_RE = re.compile(
+    r"((?:NM_\d+(?:\.\d+)?)|(?:LRG_\d+(?:t\d+)?))"
+    r"(?:\s*\([^)]*\))?"
+    r"\s*:\s*"
+    r"(c\.[^\s,;()]+)"
+    r"(?:\s*\(\s*(p\.[^)]+?)\s*\))?",
+    re.I,
+)
+
+
+def _hgvs_p_tail(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if ":" in text:
+        text = text.split(":", 1)[1].strip()
+    m = re.search(r"(p\.[A-Za-z*][^,\s;)]*)", text)
+    return m.group(1) if m else ""
+
+
 def _nm_c_pairs_from_hgvs_string(s):
-    """Split NM_…:c.… tokens from ClinVar / MyVariant HGVS strings (incl. NM_x(gene):c.)."""
+    """Split NM_/LRG_:c. tokens, keeping an embedded (p.…) when the string has one."""
     out = []
     s = str(s).strip()
-    if not s or "NM_" not in s.upper() or "c." not in s.lower():
+    upper = s.upper()
+    if not s or "C." not in upper or ("NM_" not in upper and "LRG_" not in upper):
         return out
-    for part in re.split(r"[,;]\s*", s):
-        part = part.strip()
-        if not part:
+    seen = set()
+    for m in _NM_LRG_CODING_RE.finditer(s):
+        refseq = m.group(1)
+        if refseq.upper().startswith("NM_"):
+            refseq = "NM_" + refseq.split("_", 1)[1]
+        else:
+            refseq = "LRG_" + refseq[4:]
+        cdot = m.group(2)
+        pdot = (m.group(3) or "").strip()
+        full = f"{refseq}:{cdot}"
+        if full in seen:
             continue
-        m = re.search(
-            r"(NM_\d+(?:\.\d+)?)\s*(?:\([^)]*\))?\s*:\s*(c\.[^\s,;]+)",
-            part,
-            re.I,
-        )
-        if m:
-            refseq = m.group(1)
-            cdot = m.group(2)
-            full = f"{refseq}:{cdot}"
-            out.append({"refseq": refseq, "hgvs_c": cdot, "full": full})
+        seen.add(full)
+        row = {"refseq": refseq, "hgvs_c": cdot, "full": full}
+        if pdot:
+            row["hgvs_p"] = pdot if pdot.lower().startswith("p.") else f"p.{pdot}"
+        out.append(row)
     return out
 
 
@@ -239,9 +386,19 @@ def _merge_refseq_synonyms_from_clinvar_myvariant_hit(hit, parsed_data):
     coding = hit.get("clinvar", {}).get("hgvs", {}).get("coding", [])
     if isinstance(coding, str):
         coding = [coding]
-    for cstr in coding or []:
+    protein = hit.get("clinvar", {}).get("hgvs", {}).get("protein", [])
+    if isinstance(protein, str):
+        protein = [protein]
+    for idx, cstr in enumerate(coding or []):
+        fallback_p = _hgvs_p_tail(protein[idx]) if idx < len(protein or []) else ""
         for p in _nm_c_pairs_from_hgvs_string(cstr):
+            if not str(p.get("hgvs_p") or "").strip() and fallback_p:
+                p = {**p, "hgvs_p": fallback_p}
             if p["full"] in seen:
+                for existing in pairs_add:
+                    if existing.get("full") == p["full"]:
+                        _upgrade_synonym_row(existing, p)
+                        break
                 continue
             seen.add(p["full"])
             pairs_add.append(
@@ -262,7 +419,10 @@ def _merge_refseq_synonyms_from_clinvar_myvariant_hit(hit, parsed_data):
         hg = (a.get("hgvs_c") or "").strip()
         if not hg:
             continue
+        ann_p = _hgvs_p_tail(a.get("hgvs_p"))
         for p in _nm_c_pairs_from_hgvs_string(hg):
+            if not str(p.get("hgvs_p") or "").strip() and ann_p:
+                p = {**p, "hgvs_p": ann_p}
             if p["full"] in seen:
                 continue
             seen.add(p["full"])
@@ -293,7 +453,10 @@ def _enrich_refseq_synonyms_clinvar_vid_lookup(http_session, variant_id, parsed_
     if not vid.isdigit():
         return
     try:
-        url = f"https://myvariant.info/v1/variant/clinvar.variant_id:{vid}?fields=clinvar.hgvs.coding"
+        url = (
+            f"https://myvariant.info/v1/variant/clinvar.variant_id:{vid}"
+            "?fields=clinvar.hgvs.coding,clinvar.hgvs.protein"
+        )
         resp = http_session.get(url, timeout=12)
         if resp.status_code != 200:
             return
@@ -303,7 +466,8 @@ def _enrich_refseq_synonyms_clinvar_vid_lookup(http_session, variant_id, parsed_
         cv = doc.get("clinvar") or {}
         hg = cv.get("hgvs") or {}
         coding = hg.get("coding", [])
-        fake_hit = {"clinvar": {"hgvs": {"coding": coding}}}
+        protein = hg.get("protein", [])
+        fake_hit = {"clinvar": {"hgvs": {"coding": coding, "protein": protein}}}
         _merge_refseq_synonyms_from_clinvar_myvariant_hit(fake_hit, parsed_data)
     except Exception:
         pass
@@ -340,18 +504,72 @@ def _ensure_user_nm_on_refseq_synonyms(parsed_data, target_nm_base, c_dot):
     parsed_data["refseq_nm_synonyms"] = _sort_refseq_synonym_pairs(cur)
 
 
+def _vep_reference_mismatch(resp) -> str:
+    if resp is None or getattr(resp, "status_code", 0) != 400:
+        return ""
+    try:
+        err_txt = resp.json().get("error", "")
+    except Exception:
+        err_txt = ""
+    if "does not match reference allele" in str(err_txt):
+        return str(err_txt)
+    return ""
+
+
+def _vep_fetch_first(http_session, queries, query_string):
+    """First HTTP 200 among transcript HGVS queries. A reference-allele 400 stops the list."""
+    last = None
+    last_q = ""
+    for query in queries or []:
+        url = (
+            "https://rest.ensembl.org/vep/human/hgvs/"
+            f"{urllib.parse.quote(query, safe='')}?{query_string}"
+        )
+        try:
+            resp = http_session.get(url, timeout=120)
+        except Exception as exc:
+            print(f"[vep] {query} request failed: {exc}")
+            last = None
+            last_q = query
+            continue
+        last = resp
+        last_q = query
+        if getattr(resp, "status_code", 0) == 200:
+            print(f"[vep] anchored {query}")
+            return resp, query
+        if _vep_reference_mismatch(resp):
+            return resp, query
+        print(f"[vep] {query} HTTP {getattr(resp, 'status_code', 0)}; next transcript query")
+    return last, last_q
+
+
+def _invalidate_broad_spliceai_for_new_locus(parsed_data):
+    """Drop a Broad SpliceAI hit that was scored at a different genomic locus."""
+    if parsed_data.get("spliceai_from_emg") or parsed_data.get("spliceai_emg_full_fallback"):
+        return False
+    if not parsed_data.get("spliceai_fetched"):
+        return False
+    parsed_data.pop("spliceai_fetched", None)
+    for key in (
+        "spliceai_ds_ag", "spliceai_ds_al", "spliceai_ds_dg", "spliceai_ds_dl",
+        "spliceai_dp_ag", "spliceai_dp_al", "spliceai_dp_dg", "spliceai_dp_dl",
+        "splice_api_error",
+    ):
+        parsed_data.pop(key, None)
+    print("[spliceai] cleared Broad scores after the transcript-anchored locus moved")
+    return True
+
+
 def _fetch_vep_refseq_synonyms_supplemental(http_session, nm_base, c_dot):
     """Lightweight VEP call when the main VEP block did not populate RefSeq synonyms."""
     if not nm_base or not str(nm_base).upper().startswith(("NM_", "NR_")):
         return {"pairs": [], "tails": []}
     try:
-        hq = _vep_hgvs_query(nm_base, c_dot) or f"{nm_base}:{c_dot}"
-        url = (
-            "https://rest.ensembl.org/vep/human/hgvs/"
-            f"{urllib.parse.quote(hq, safe='')}?hgvs=1&refseq=1&mane=1&canonical=1"
+        queries = vep_hgvs_attempt_list(nm_base, c_dot)
+        resp, _used = _vep_fetch_first(
+            http_session, queries, "hgvs=1&refseq=1&mane=1&canonical=1"
         )
-        resp = http_session.get(url, timeout=45)
-        if resp.status_code != 200:
+        if resp is None or getattr(resp, "status_code", 0) != 200:
             return {"pairs": [], "tails": []}
         vd = resp.json()
         if not vd or len(vd) < 1:
@@ -471,6 +689,212 @@ def _ingest_pangolin_broad_response(parsed_data, pan_resp):
         print(f"Pangolin Broad API Error: {e}")
 
 
+def _c_dot_coding_indel_cds_bounds(c_dot):
+    """Inclusive CDS bounds for a coding deletion. Intronic (+/−) and UTR (*) forms return None."""
+    s = re.sub(r"\s+", "", str(c_dot or ""))
+    if not re.match(r"(?i)c\.\d", s):
+        return None
+    if re.search(r"(?i)c\.\d+[\+\-]", s) or "*" in s:
+        return None
+    if re.search(r"(?i)(?:ins|dup)", s) and not re.search(r"(?i)del", s):
+        return None
+    pair = re.search(r"(?i)c\.(\d+)_(\d+)(?:del|delins)", s)
+    if pair:
+        a, b = int(pair.group(1)), int(pair.group(2))
+        if a < 1 or b < 1:
+            return None
+        return (a, b) if a <= b else (b, a)
+    one = re.search(r"(?i)c\.(\d+)del", s)
+    if one:
+        n = int(one.group(1))
+        if n < 1:
+            return None
+        return n, n
+    return None
+
+
+def _inframe_deleted_scan_applies(parsed_data):
+    """Plain coding in-frame deletion/delins. Splice-excised spans stay on the skipped-exon scan."""
+    csq = str((parsed_data or {}).get("consequence") or "").lower()
+    if "inframe" not in csq:
+        return False
+    if "splice" in csq:
+        return False
+    if _splice_deleted_coords_complete(parsed_data):
+        return False
+    if (parsed_data or {}).get("spliceai_exon_skip_spliceai_primary"):
+        return False
+    if _whole_exon_skip_modeled(parsed_data):
+        return False
+    return _inframe_deleted_aa_bounds(parsed_data) is not None
+
+
+def _hydrate_inframe_deleted_coords(parsed_data):
+    """Fill inframe_deleted_coords from c. CDS bounds, then codon math, then the variant locus."""
+    bounds = _inframe_deleted_aa_bounds(parsed_data)
+    if not bounds:
+        return False
+    parsed_data["inframe_deleted_aa_range"] = [bounds[0], bounds[1]]
+    cds = _c_dot_coding_indel_cds_bounds(parsed_data.get("c_dot"))
+    if not cds:
+        lo, hi = bounds
+        cds = ((lo - 1) * 3 + 1, hi * 3)
+    geo = _cds_interval_to_genomic(parsed_data, cds[0], cds[1])
+    if geo and geo.get("chr") and geo.get("start") and geo.get("end"):
+        parsed_data["inframe_deleted_coords"] = geo
+        return True
+    try:
+        g0 = int(parsed_data.get("grch38_start") or 0)
+        g1 = int(parsed_data.get("grch38_end") or g0)
+    except (TypeError, ValueError):
+        g0 = g1 = 0
+    chrom = parsed_data.get("grch38_chrom")
+    if chrom and g0 > 0 and g1 > 0:
+        parsed_data["inframe_deleted_coords"] = {
+            "chr": str(chrom).replace("chr", ""),
+            "start": min(g0, g1),
+            "end": max(g0, g1),
+        }
+        return True
+    parsed_data["inframe_deleted_plp_coords_unavailable"] = True
+    return False
+
+
+def _inframe_hit_is_query_allele(parsed_data, hit):
+    own = str((parsed_data or {}).get("clinvar_rcv") or "").strip()
+    vid = str((hit or {}).get("clinvar_vid") or "").strip()
+    if own and vid and vid == own:
+        return True
+    own_c = _norm_c_dot_for_upstream_dedupe((parsed_data or {}).get("c_dot"))
+    hit_c = _norm_c_dot_for_upstream_dedupe(
+        (hit or {}).get("c_dot_norm") or (hit or {}).get("label") or ""
+    )
+    return bool(own_c and hit_c and own_c == hit_c)
+
+
+def _fold_inframe_deleted_hgmd_pmids(parsed_data):
+    """Add PMIDs from alleles inside the deletion onto the HGMD context list."""
+    extra = []
+    for hit in (parsed_data or {}).get("inframe_deleted_pathogenic_hits") or []:
+        for raw in hit.get("pmids") or []:
+            text = str(raw).replace(".0", "").strip()
+            if text.isdigit():
+                extra.append(text)
+    if not extra:
+        return
+    current = [str(item) for item in (parsed_data.get("hgmd_excel_pmids") or [])]
+    seen = set(current)
+    for item in extra:
+        if item not in seen:
+            current.append(item)
+            seen.add(item)
+    parsed_data["hgmd_excel_pmids"] = current
+
+
+def _run_inframe_deleted_region_plp_scan(parsed_data, effective_gene):
+    """ClinVar VCF + HGMD P/LP alleles whose residues fall inside a coding in-frame deletion."""
+    if not _inframe_deleted_scan_applies(parsed_data):
+        return False
+    if parsed_data.get("inframe_deleted_plp_checked"):
+        return bool(parsed_data.get("inframe_overlap_pathogenic"))
+    bounds = _inframe_deleted_aa_bounds(parsed_data)
+    if not bounds:
+        return False
+    aa_lo, aa_hi = bounds
+    if not _hydrate_inframe_deleted_coords(parsed_data):
+        return False
+    del_c = parsed_data.get("inframe_deleted_coords") or {}
+    try:
+        vcf_chrom = str(del_c.get("chr") or "").replace("chr", "")
+        g0, g1 = _ensembl_inclusive_to_pysam_fetch_interval(del_c.get("start"), del_c.get("end"))
+        hits = []
+        if _clinvar_vcf() is not None and vcf_chrom and g0 is not None and g1 is not None:
+            parsed_data["inframe_deleted_plp_checked"] = True
+            seen = set()
+            for rec in _clinvar_vcf().fetch(vcf_chrom, g0, g1):
+                if "CLNSIG" not in rec.info:
+                    continue
+                sig = rec.info.get("CLNSIG", [""])[0].lower()
+                if not _clinvar_geneinfo_matches(rec.info.get("GENEINFO", ""), effective_gene):
+                    continue
+                if not _clinvar_plp_sig_for_deleted_exon(sig):
+                    continue
+                vid = str(rec.id or "").strip()
+                if not vid or vid in seen:
+                    continue
+                seen.add(vid)
+                raw_sig = sig.replace("_", " ").title()
+                hgvs_list = rec.info.get("CLNHGVS", [])
+                g_hgvs = str(hgvs_list[0]).split(":")[-1] if hgvs_list else ""
+                link_id = vid
+                if "RCV" in rec.info:
+                    rcvs = rec.info.get("RCV", [])
+                    if rcvs:
+                        link_id = str(rcvs[0]).split("|")[0]
+                hit = {
+                    "label": f"{g_hgvs or 'Unknown c.'} ({raw_sig})",
+                    "link": clinvar_portal_url(link_id),
+                    "clinvar_vid": vid,
+                    "source": "clinvar",
+                    "c_dot_norm": "",
+                    "_raw_sig": raw_sig,
+                }
+                if _inframe_hit_is_query_allele(parsed_data, hit):
+                    continue
+                hits.append(hit)
+            if hits:
+                emap = _fetch_clinvar_esummary_map(
+                    http_session, [h["clinvar_vid"] for h in hits]
+                )
+                kept = []
+                for hit in hits:
+                    cdot = _clinvar_cdot_label_from_esummary(emap.get(str(hit["clinvar_vid"])))
+                    if cdot:
+                        hit["label"] = f"{cdot} ({hit['_raw_sig']})"
+                        hit["c_dot_norm"] = _norm_c_dot_for_upstream_dedupe(cdot.split(" (p.")[0])
+                        pos = _protein_position_from_hgvs_label(hit["label"])
+                        if pos is not None:
+                            hit["position"] = pos
+                    hit.pop("_raw_sig", None)
+                    if _inframe_hit_is_query_allele(parsed_data, hit):
+                        continue
+                    pos = hit.get("position")
+                    if pos is not None and not (aa_lo <= int(pos) <= aa_hi):
+                        continue
+                    kept.append(hit)
+                hits = kept
+        else:
+            parsed_data["inframe_deleted_plp_vcf_unavailable"] = True
+        _merge_hgmd_skipped_exon_hits(hits, effective_gene, aa_lo, aa_hi)
+        hits = [
+            hit for hit in hits
+            if not _inframe_hit_is_query_allele(parsed_data, hit)
+            and (
+                hit.get("position") is None
+                or aa_lo <= int(hit.get("position")) <= aa_hi
+            )
+        ]
+        if hits:
+            hits.sort(key=lambda item: (item.get("label") or ""))
+            parsed_data["inframe_deleted_pathogenic_hits"] = hits
+            if not parsed_data.get("inframe_deleted_plp_checked"):
+                parsed_data["inframe_deleted_plp_checked"] = True
+        elif parsed_data.get("inframe_deleted_plp_checked"):
+            parsed_data["inframe_deleted_pathogenic_hits"] = []
+        coords = parsed_data.get("inframe_deleted_coords") or {}
+        search = _clinvar_region_plp_search_url(
+            coords.get("chr"), coords.get("start"), coords.get("end")
+        )
+        if search:
+            parsed_data["inframe_deleted_pathogenic_clinvar_search_link"] = search
+        _finalize_inframe_deleted_plp_links(parsed_data, effective_gene)
+        return True
+    except Exception as exc:
+        print(f"In-frame deleted-region ClinVar lookup error: {exc}")
+        parsed_data["inframe_deleted_plp_checked"] = False
+        return False
+
+
 def _run_skipped_exon_clinvar_plp_scan(parsed_data, effective_gene):
     """
     Scan local ClinVar VCF (+ HGMD aa span) for P/LP hits in splice_deleted_coords.
@@ -556,6 +980,78 @@ def _run_skipped_exon_clinvar_plp_scan(parsed_data, effective_gene):
         return False
 
 
+def _run_junction_deleted_span_plp_scan(parsed_data, effective_gene):
+    """ClinVar + HGMD P/LP whose alleles overlap the partial-exon deletion, not the rest of the exon."""
+    if not parsed_data.get("junction_partial_exon_primary"):
+        return False
+    if parsed_data.get("junction_deleted_plp_checked"):
+        return True
+    from vc_engine.junction_del import hydrate_junction_deleted_coords
+    if not hydrate_junction_deleted_coords(parsed_data):
+        return False
+    coords = parsed_data.get("junction_deleted_coords") or {}
+    hits = []
+    try:
+        vcf_chrom = str(coords.get("chr") or "").replace("chr", "")
+        g0, g1 = _ensembl_inclusive_to_pysam_fetch_interval(coords.get("start"), coords.get("end"))
+        if _clinvar_vcf() is not None and vcf_chrom and g0 is not None and g1 is not None:
+            seen = set()
+            for rec in _clinvar_vcf().fetch(vcf_chrom, g0, g1):
+                if "CLNSIG" not in rec.info:
+                    continue
+                sig = rec.info.get("CLNSIG", [""])[0].lower()
+                if not _clinvar_geneinfo_matches(rec.info.get("GENEINFO", ""), effective_gene):
+                    continue
+                if not _clinvar_plp_sig_for_deleted_exon(sig):
+                    continue
+                vid = str(rec.id or "").strip()
+                if not vid or vid in seen:
+                    continue
+                seen.add(vid)
+                raw_sig = sig.replace("_", " ").title()
+                hgvs_list = rec.info.get("CLNHGVS", [])
+                g_hgvs = str(hgvs_list[0]).split(":")[-1] if hgvs_list else ""
+                hits.append({
+                    "label": f"ClinVar variation {vid} ({raw_sig})",
+                    "genomic_hgvs": g_hgvs,
+                    "link": clinvar_portal_url(vid),
+                    "clinvar_vid": vid,
+                    "source": "clinvar",
+                    "c_dot_norm": "",
+                    "_raw_sig": raw_sig,
+                })
+            if hits:
+                try:
+                    emap = _fetch_clinvar_esummary_map(
+                        http_session, [hit["clinvar_vid"] for hit in hits]
+                    )
+                except Exception as exc:
+                    print(f"Junction deleted-span ClinVar esummary error: {exc}")
+                    emap = {}
+                for hit in hits:
+                    cdot = _clinvar_cdot_label_from_esummary(emap.get(str(hit["clinvar_vid"])))
+                    if cdot:
+                        hit["label"] = f"{cdot} ({hit['_raw_sig']})"
+                        hit["c_dot_norm"] = _norm_c_dot_for_upstream_dedupe(cdot.split(" (p.")[0])
+                    hit.pop("_raw_sig", None)
+            from vc_engine.junction_del import apply_clinvar_coding_labels
+            apply_clinvar_coding_labels(parsed_data, hits)
+        else:
+            parsed_data["junction_deleted_plp_vcf_unavailable"] = True
+        span = parsed_data.get("junction_span") or {}
+        if span.get("aa_lo") and span.get("aa_hi"):
+            _merge_hgmd_skipped_exon_hits(
+                hits, effective_gene, span["aa_lo"], span["aa_hi"]
+            )
+        parsed_data["junction_deleted_span_hits"] = hits
+        parsed_data["junction_deleted_plp_checked"] = True
+        return True
+    except Exception as exc:
+        print(f"Junction deleted-span ClinVar lookup error: {exc}")
+        parsed_data["junction_deleted_plp_checked"] = False
+        return False
+
+
 def _ensure_skipped_exon_interval_and_plp_scan(parsed_data, effective_gene, session=None):
     """Fetch coding_exons if needed, hydrate skipped-exon coords, then run P/LP scan."""
     if _suppress_skipped_exon_scan_for_exon_internal_frameshift(parsed_data):
@@ -574,7 +1070,24 @@ def _ensure_skipped_exon_interval_and_plp_scan(parsed_data, effective_gene, sess
         _ensure_coding_exons_for_splice_viz(parsed_data, session or http_session)
     _hydrate_splice_excised_region(parsed_data)
     _hydrate_whole_exon_skip_deleted_coords(parsed_data)
-    return _run_skipped_exon_clinvar_plp_scan(parsed_data, effective_gene)
+    try:
+        from vc_engine.junction_del import annotate_region_plp_mechanisms, expand_junction_intron_flank
+        expand_junction_intron_flank(parsed_data)
+    except Exception as _flank_err:
+        print(f"junction intron flank: {_flank_err}")
+        annotate_region_plp_mechanisms = None
+    scanned = _run_skipped_exon_clinvar_plp_scan(parsed_data, effective_gene)
+    try:
+        _run_junction_deleted_span_plp_scan(parsed_data, effective_gene)
+    except Exception as _jscan_err:
+        print(f"junction deleted-span scan: {_jscan_err}")
+    try:
+        if annotate_region_plp_mechanisms is None:
+            from vc_engine.junction_del import annotate_region_plp_mechanisms
+        annotate_region_plp_mechanisms(parsed_data)
+    except Exception as _triage_err:
+        print(f"junction P/LP triage: {_triage_err}")
+    return scanned
 
 
 def _protein_frameshift_anchor(p_str):
@@ -1287,22 +1800,19 @@ def _collagen_residue_triplet_label(prot_seq, aa_num, *, native_only=False):
 
 
 def _collagen_native_repeats_in_aa_window(prot_seq, aa_lo, aa_hi):
-    """Count native Gly-X-Y repeats with a G anchor in [aa_lo, aa_hi] (1-based, inclusive)."""
+    """Count Gly-X-Y repeats whose glycine anchor falls in [aa_lo, aa_hi] (1-based).
+
+    Each anchor counts once. Adding the whole block length for every glycine
+    in the window turns a 16-repeat block with 3 glycines on screen into 48.
+    """
     if not prot_seq:
         return 0
     lo = max(1, int(aa_lo))
     hi = min(len(prot_seq), int(aa_hi))
-    seen_g = set()
     total = 0
     for pos in range(lo, hi + 1):
-        g_idx = pos - 1
-        if g_idx in seen_g or prot_seq[g_idx] != 'G':
-            continue
-        run = _collagen_gly_run_length(prot_seq, g_idx)
-        if run <= 0:
-            continue
-        seen_g.add(g_idx)
-        total += run
+        if _collagen_triplet_role_at_aa(prot_seq, pos) == 'Gly':
+            total += 1
     return total
 
 
@@ -1942,14 +2452,54 @@ def _append_collagen_logic_section(sections, parsed_data):
     sections.append(("Collagen motif", _logic_lines_block(text)))
 
 
+def _allele_shown_c(row):
+    return str((row or {}).get("display_hgvs_c") or (row or {}).get("hgvs_c") or "").strip()
+
+
+def _allele_shown_p(row):
+    return str(
+        (row or {}).get("display_hgvs_p")
+        or (row or {}).get("hgvs_p")
+        or (row or {}).get("amino")
+        or ""
+    ).strip()
+
+
+def _allele_dedupe_token(row):
+    """VID, else curated-frame c. (``c_dot_norm`` / display c. / native c.)."""
+    vid = str((row or {}).get("vid") or "").strip()
+    if vid and vid not in {"?", "None", "nan"}:
+        return ("vid", vid)
+    raw = (
+        (row or {}).get("c_dot_norm")
+        or (row or {}).get("display_hgvs_c")
+        or (row or {}).get("hgvs_c")
+        or ""
+    )
+    token = _cdot_token(raw).lower()
+    if token:
+        return ("c", token)
+    return None
+
+
+def _take_unique_allele(row, seen):
+    key = _allele_dedupe_token(row)
+    if key is None:
+        return True
+    if key in seen:
+        return False
+    seen.add(key)
+    return True
+
+
 def _format_allele_entries_plain(alleles):
     """Plain-text ClinVar allele lines for logic / copy-paste."""
     out = []
     for a in alleles or []:
         if not isinstance(a, dict):
             continue
-        hgvs_c = (a.get('hgvs_c') or '').strip()
-        hgvs_p = (a.get('hgvs_p') or '').strip()
+        hgvs_c = _allele_shown_c(a)
+        hgvs_p = _allele_shown_p(a)
         if hgvs_c and hgvs_p and hgvs_c != hgvs_p:
             hgvs = f"{hgvs_c} / {hgvs_p}"
         elif hgvs_p:
@@ -1958,7 +2508,9 @@ def _format_allele_entries_plain(alleles):
             hgvs = hgvs_c or '?'
         sig = (a.get('significance') or '?').strip()
         vid = (a.get('vid') or '?').strip()
-        out.append(f"{hgvs} — {sig} (ClinVar {vid})")
+        alias = str(a.get("alias") or "").strip()
+        alias_bit = f"; {alias}" if alias else ""
+        out.append(f"{hgvs} — {sig} (ClinVar {vid}){alias_bit}")
     return out
 
 
@@ -1968,8 +2520,8 @@ def _format_hgmd_residue_plain(hits):
     for hit in hits or []:
         if not isinstance(hit, dict):
             continue
-        hgvs_c = (hit.get("hgvs_c") or "").strip()
-        amino = (hit.get("amino") or "").strip()
+        hgvs_c = _allele_shown_c(hit)
+        amino = _allele_shown_p(hit)
         if hgvs_c and amino and hgvs_c != amino:
             hgvs = f"{hgvs_c} / {amino}"
         else:
@@ -2008,38 +2560,34 @@ def _allelic_nucleotide_change_lines(parsed_data):
 
 
 def _allelic_amino_acid_change_lines(parsed_data):
-    """P/LP or VUS at the exact same protein residue (different nucleotide change).
+    """P/LP or VUS at the curated codon (any of the three bases).
 
     Regional ±5 aa neighbors belong in nearby-residue context, not here.
+    HGMD rows often have no VID, so repeats collapse on c. as well.
     """
     lines = []
-    seen_vids = set()
+    seen = set()
     for a in (parsed_data.get('same_protein_position_alleles') or []) + (
         parsed_data.get('pm5_local_alleles') or []
     ):
-        vid = str(a.get('vid') or '').strip()
-        if vid and vid in seen_vids:
+        if not _take_unique_allele(a, seen):
             continue
-        if vid:
-            seen_vids.add(vid)
         lines.extend(_format_allele_entries_plain([a]))
     det = parsed_data.get('different_pathogenic_details') or {}
-    if str(det.get("source") or "") == "HGMD":
-        return lines
-    if parsed_data.get('different_pathogenic') and det:
-        vid = str(det.get('vid') or '').strip()
-        if vid and vid in seen_vids:
-            return lines
-        if vid:
-            seen_vids.add(vid)
-        p_str = (det.get('hgvs_p') or 'pathogenic colocalization').strip()
-        c_str = (det.get('hgvs_c') or '').strip()
-        vid_disp = vid or '?'
-        if c_str and p_str:
-            hgvs = f"{c_str} / {p_str}"
-        else:
-            hgvs = p_str or c_str or '?'
-        lines.append(f"{hgvs} — Pathogenic (ClinVar {vid_disp})")
+    if str(det.get("source") or "") != "HGMD" and parsed_data.get('different_pathogenic') and det:
+        if _take_unique_allele(det, seen):
+            p_str = _allele_shown_p(det) or 'pathogenic colocalization'
+            c_str = _allele_shown_c(det)
+            vid_disp = str(det.get('vid') or '?').strip() or '?'
+            if c_str and p_str:
+                hgvs = f"{c_str} / {p_str}"
+            else:
+                hgvs = p_str or c_str or '?'
+            lines.append(f"{hgvs} — Pathogenic (ClinVar {vid_disp})")
+    for hit in parsed_data.get("hgmd_amino_acid_alternates") or []:
+        if not _take_unique_allele(hit, seen):
+            continue
+        lines.extend(_format_hgmd_residue_plain([hit]))
     return lines
 
 
@@ -2151,15 +2699,21 @@ def _append_allelic_context_logic_sections(sections, parsed_data):
     if entry:
         lines.append(entry)
     nuc = _allelic_nucleotide_change_lines(parsed_data)
-    nuc.extend(_format_hgmd_residue_plain(parsed_data.get("hgmd_nucleotide_alternates")))
+    seen_nuc = set()
+    for row in (parsed_data.get("alternate_alleles") or []) + (parsed_data.get("vus_alternate_alleles") or []):
+        _take_unique_allele(row, seen_nuc)
+    hgmd_nuc = []
+    for hit in parsed_data.get("hgmd_nucleotide_alternates") or []:
+        if _take_unique_allele(hit, seen_nuc):
+            hgmd_nuc.append(hit)
+    nuc.extend(_format_hgmd_residue_plain(hgmd_nuc))
     aa = _allelic_amino_acid_change_lines(parsed_data)
-    aa.extend(_format_hgmd_residue_plain(parsed_data.get("hgmd_amino_acid_alternates")))
     nearby = _allelic_nearby_residue_change_lines(parsed_data)
 
     if nuc:
         lines.append("Same nucleotide: " + "; ".join(nuc))
     if aa:
-        lines.append("Same amino acid change: " + "; ".join(aa))
+        lines.append("Same amino acid position: " + "; ".join(aa))
     if nearby:
         lines.append("Nearby residue (±5 aa): " + "; ".join(nearby))
 
@@ -2188,6 +2742,11 @@ def _append_allelic_context_logic_sections(sections, parsed_data):
 
 
 def _append_clinical_overlap_sections(sections, parsed_data):
+    if parsed_data.get("junction_partial_exon_primary"):
+        from vc_engine.junction_del import junction_deleted_region_context_html
+        body = junction_deleted_region_context_html(parsed_data)
+        if body:
+            sections.append(("Clinical context", body))
     if parsed_data.get('identical_pathogenic'):
         acc = parsed_data.get('identical_pathogenic_rcv', '')
         sections.append((
@@ -2201,10 +2760,17 @@ def _append_clinical_overlap_sections(sections, parsed_data):
                 "Clinical context",
                 "Different amino acid change at the same codon is Pathogenic in ClinVar.",
             ))
+    elif (
+        parsed_data.get("inframe_deleted_plp_checked")
+        or parsed_data.get("inframe_deleted_pathogenic_hits")
+    ):
+        body = _inframe_deleted_plp_hits_markup(parsed_data)
+        if body:
+            sections.append(("Clinical context", body))
     elif parsed_data.get('inframe_overlap_pathogenic'):
         sections.append((
             "Clinical context",
-            "Established Pathogenic variant falls inside this in-frame indel interval.",
+            "In-frame del/indel with P/LP inside this interval.",
         ))
     elif parsed_data.get('internal_hotspot'):
         hs_vars = parsed_data.get('internal_hotspot')
@@ -2596,31 +3162,71 @@ def _append_identical_protein_allele(parsed_data, allele):
     parsed_data["identical_pathogenic"] = True
 
 
+def _curated_frame_protein(user_p, hit, maps):
+    """Protein HGVS on the curated residue, projecting an isoform number when needed."""
+    native = str((hit or {}).get("amino") or (hit or {}).get("hgvs_p") or "").strip()
+    shown = str((hit or {}).get("display_hgvs_p") or native).strip()
+    user = _parse_missense_substitution_hgvs_p(user_p)
+    if not user:
+        return shown
+
+    def aligned(text):
+        sub = _parse_missense_substitution_hgvs_p(text)
+        return bool(sub and sub["pos"] == user["pos"] and sub["ref_1"] == user["ref_1"])
+
+    if aligned(shown):
+        return shown
+    for row in maps or []:
+        if not isinstance(row, dict):
+            continue
+        projected = _project_hgvs_p_to_curated_residue(
+            native, user["pos"], row.get("aa_delta"), user["ref_1"],
+        )
+        if aligned(projected):
+            return projected
+    return ""
+
+
+def _hgmd_allele_record(hit, frame_p):
+    native_p = str(hit.get("amino") or hit.get("hgvs_p") or "").strip()
+    row = {
+        "hgvs_c": hit.get("hgvs_c") or "",
+        "hgvs_p": native_p or frame_p,
+        "tag": hit.get("tag") or "",
+        "pmids": list(hit.get("pmids") or []),
+        "link": hit.get("link") or "",
+        "source": "HGMD",
+    }
+    display_c = str(hit.get("display_hgvs_c") or "").strip()
+    if display_c and display_c != row["hgvs_c"]:
+        row["display_hgvs_c"] = display_c
+    if frame_p and frame_p != row["hgvs_p"]:
+        row["display_hgvs_p"] = frame_p
+    alias = str(hit.get("alias") or "").strip()
+    if alias:
+        row["alias"] = alias
+    return row
+
+
 def _collect_hgmd_ps1_alleles(parsed_data):
     """HGMD DM rows with this same protein change are PS1, not a different-residue PM5."""
     user_p = str(parsed_data.get("hgvs_p") or "").strip()
     if not user_p:
         return
+    maps = parsed_data.get("refseq_isoform_maps") or []
     for bucket in ("hgmd_nucleotide_alternates", "hgmd_amino_acid_alternates"):
         for hit in parsed_data.get(bucket) or []:
             if not isinstance(hit, dict):
                 continue
-            amino = str(hit.get("amino") or "").strip()
             tag = str(hit.get("tag") or "").strip()
             if not tag.upper().startswith("DM"):
                 continue
-            if not _missense_same_aa_change(user_p, amino):
+            frame_p = _curated_frame_protein(user_p, hit, maps)
+            if not frame_p or not _missense_same_aa_change(user_p, frame_p):
                 continue
             if _same_queried_cdot(parsed_data.get("c_dot"), hit.get("hgvs_c")):
                 continue
-            _append_identical_protein_allele(parsed_data, {
-                "hgvs_c": hit.get("hgvs_c") or "",
-                "hgvs_p": amino,
-                "tag": tag,
-                "pmids": list(hit.get("pmids") or []),
-                "link": hit.get("link") or "",
-                "source": "HGMD",
-            })
+            _append_identical_protein_allele(parsed_data, _hgmd_allele_record(hit, frame_p))
 
 
 def _hgmd_missense_on_curated_residue(user_p, amino, maps):
@@ -2671,20 +3277,17 @@ def _collect_hgmd_pm5_alleles(parsed_data):
                 continue
             if _same_queried_cdot(parsed_data.get("c_dot"), hgvs_c):
                 continue
-            if not _hgmd_missense_on_curated_residue(user_p, amino, maps):
+            frame_p = _curated_frame_protein(user_p, hit, maps)
+            if frame_p:
+                if not _hgmd_missense_on_curated_residue(user_p, frame_p, []):
+                    continue
+            elif not _hgmd_missense_on_curated_residue(user_p, amino, maps):
                 continue
             key = hgvs_c.lower()
             if key in seen:
                 continue
             seen.add(key)
-            found.append({
-                "hgvs_c": hgvs_c,
-                "hgvs_p": amino,
-                "tag": tag,
-                "pmids": list(hit.get("pmids") or []),
-                "link": hit.get("link") or "",
-                "source": "HGMD",
-            })
+            found.append(_hgmd_allele_record(hit, frame_p or amino))
     if not found:
         return
     parsed_data["hgmd_pm5_alleles"] = found
@@ -2693,8 +3296,8 @@ def _collect_hgmd_pm5_alleles(parsed_data):
     first = found[0]
     parsed_data["different_pathogenic"] = True
     parsed_data["different_pathogenic_details"] = {
-        "hgvs_c": first["hgvs_c"],
-        "hgvs_p": first["hgvs_p"],
+        "hgvs_c": first.get("display_hgvs_c") or first["hgvs_c"],
+        "hgvs_p": first.get("display_hgvs_p") or first["hgvs_p"],
         "tag": first["tag"],
         "pmids": first["pmids"],
         "link": first["link"],
@@ -3607,9 +4210,12 @@ def _populate_local_allele_lists_from_hits(
                     or ""
                 )
                 same_protein_position_alleles.append(entry)
-            if _clinvar_rcv_any_pathogenic_or_likely(_clinvar_rcv_list_from_hit(ah)):
-                if not any(x["vid"] == vid for x in pm5_local_alleles):
-                    pm5_local_alleles.append(entry)
+            if (
+                _clinvar_rcv_any_pathogenic_or_likely(_clinvar_rcv_list_from_hit(ah))
+                and _pm5_different_missense(parsed_data.get("hgvs_p"), entry.get("hgvs_p"))
+                and not any(x["vid"] == vid for x in pm5_local_alleles)
+            ):
+                pm5_local_alleles.append(entry)
         elif bucket == "regional":
             if not any(x["vid"] == vid for x in regional_hotspot):
                 regional_hotspot.append(entry)
@@ -3914,28 +4520,36 @@ def _build_coding_inframe_indel_outcome(parsed_data):
 
 def _reconcile_grch38_coords_via_vep_hgvs(parsed_data, http_session, target_transcript, c_dot, effective_gene):
     """
-    Anchor GRCh38 coordinates on Ensembl VEP for the requested HGVS c. transcript.
+    Anchor GRCh38 coordinates on Ensembl VEP for the requested HGVS transcript.
 
-    MyVariant/ClinVar genomic HGVS strings can point at a different locus than the
-    NM_:c. the user entered (e.g. FGFR3 c.749C>G → ClinVar NC_000004.12:g.1803571…
-    vs VEP chr4:1801844). SpliceAI/Pangolin must use the VEP locus or scores and
-    splice math will be wrong or absent.
+    Tries the versioned accession, then the versionless accession, then ENST.
+    A gene-level ``GENE:c.`` query is not used when the user named NM_/NR_/ENST:
+    that locus can belong to a different isoform. If this correction moves a
+    locus that Broad already scored, those SpliceAI fields are cleared so the
+    next ping uses the transcript-anchored coordinate.
     """
     if not (c_dot or '').strip():
         return False
-    tx = (target_transcript or '').strip()
+    tx = (
+        parsed_data.get('target_transcript_raw')
+        or target_transcript
+        or ''
+    ).strip()
     gene = (effective_gene or parsed_data.get('gene_symbol') or parsed_data.get('gene') or '').strip()
-    hgvs_q = _vep_hgvs_query(tx, c_dot, gene)
-    if not hgvs_q:
+    requested = _is_transcript_accession(tx)
+    queries = vep_hgvs_attempt_list(
+        tx,
+        c_dot,
+        "" if requested else gene,
+        parsed_data.get('ensembl_transcript_id') or '',
+    )
+    if not queries:
         return False
     try:
-        import urllib.parse
-        vep_url = (
-            f"https://rest.ensembl.org/vep/human/hgvs/{urllib.parse.quote(hgvs_q, safe='')}"
-            f"?content-type=application/json&vcf_string=1"
+        vresp, hgvs_q = _vep_fetch_first(
+            http_session, queries, "content-type=application/json&vcf_string=1"
         )
-        vresp = http_session.get(vep_url, timeout=60)
-        if vresp.status_code != 200:
+        if vresp is None or getattr(vresp, 'status_code', 0) != 200:
             return False
         payload = vresp.json()
         if not payload:
@@ -3951,11 +4565,15 @@ def _reconcile_grch38_coords_via_vep_hgvs(parsed_data, http_session, target_tran
             cur_start = int(parsed_data.get('grch38_start') or 0)
         except (TypeError, ValueError):
             cur_start = 0
+        cur_chrom = str(parsed_data.get('grch38_chrom') or '')
+        cur_ref = str(parsed_data.get('ref') or '')
+        cur_alt = str(parsed_data.get('alt') or '')
         vep_start = int(v_start)
-        changed = cur_start != vep_start
         parsed_data['grch38_chrom'] = v_chrom
         parsed_data['grch38_start'] = vep_start
         parsed_data['grch38_end'] = v0.get('end', vep_start)
+        parsed_data['vep_hgvs_query'] = hgvs_q
+        parsed_data['vep_transcript_locus_ok'] = True
         _vep_vcf = v0.get('vcf_string')
         if _vep_vcf:
             parsed_data['vep_vcf_string'] = _vep_vcf
@@ -3973,11 +4591,18 @@ def _reconcile_grch38_coords_via_vep_hgvs(parsed_data, http_session, target_tran
                 )
                 parsed_data['ref'] = _ra_n
                 parsed_data['alt'] = _aa_n
-        if changed and cur_start:
+        changed = (
+            cur_start != vep_start
+            or (cur_chrom and cur_chrom != v_chrom)
+            or (cur_ref and cur_ref != str(parsed_data.get('ref') or ''))
+            or (cur_alt and cur_alt != str(parsed_data.get('alt') or ''))
+        )
+        if changed and (cur_start or cur_chrom):
             print(
                 f"[coord-reconcile] VEP HGVS {hgvs_q} → {v_chrom}:{vep_start} "
-                f"(replacing prior grch38_start {cur_start})"
+                f"(replacing prior {cur_chrom}:{cur_start})"
             )
+            _invalidate_broad_spliceai_for_new_locus(parsed_data)
         return True
     except Exception as exc:
         print(f"[coord-reconcile] VEP HGVS lookup failed: {exc}")
@@ -4384,9 +5009,17 @@ def analyze_variant():
             c_dot = c_dot_raw
         c_dot = _normalize_dna_hgvs_prefix(c_dot)
             
-        target_transcript = data.get('transcript', '').strip()
-        if target_transcript and '.' in target_transcript:
-            target_transcript = target_transcript.split('.')[0]
+        target_transcript_raw = (data.get('transcript') or '').strip()
+        _tx_in_cdot = re.search(
+            r'((?:NM_|NR_|ENST)\d+(?:\.\d+)?)', c_dot_raw or '', re.I
+        )
+        if _tx_in_cdot and not target_transcript_raw:
+            target_transcript_raw = _tx_in_cdot.group(1)
+        # Base accession for MyVariant / ClinVar / SnpEff. VEP keeps the version
+        # on target_transcript_raw (versionless NM often 500s for UTR alleles).
+        target_transcript = (
+            target_transcript_raw.split('.')[0] if target_transcript_raw else ''
+        )
         clinical_notes = data.get('clinical_notes', '').strip()
         intake_hgvs_p = (
             data.get('hgvs_p')
@@ -4440,12 +5073,17 @@ def analyze_variant():
         # Fallback 1: If MyVariant didn't confirm the c.dot, try to get the gene symbol using VEP quickly just for the AI prompts
         if not valid_hit_found:
             try:
-                # Prefer NR_/NM_/ENST:HGVS when available (snRNA uses NR_:n.)
-                _tmp_hgvs = _vep_hgvs_query(target_transcript, c_dot, gene) or f"{gene}:{c_dot}"
-                # Add NMD=1 to get nonsense-mediated decay flags, Protein=1 for lengths, hgvs=1 for p. notation, mane=1 for MANE transcripts
-                tmp_vep_url = f"https://rest.ensembl.org/vep/human/hgvs/{urllib.parse.quote(_tmp_hgvs, safe='')}"
-                tmp_vep_response = http_session.get(tmp_vep_url, timeout=120)
-                if tmp_vep_response.status_code == 200:
+                # Prefer the versioned NR_/NM_/ENST the user typed. No GENE:c. when
+                # that accession was requested — it can resolve a different isoform.
+                _tmp_queries = vep_hgvs_attempt_list(
+                    target_transcript_raw or target_transcript,
+                    c_dot,
+                    "" if _is_transcript_accession(target_transcript_raw or target_transcript) else gene,
+                )
+                tmp_vep_response, _tmp_q = _vep_fetch_first(
+                    http_session, _tmp_queries, "content-type=application/json"
+                )
+                if tmp_vep_response is not None and tmp_vep_response.status_code == 200:
                     tmp_vep_data = tmp_vep_response.json()
                     if tmp_vep_data and len(tmp_vep_data) > 0:
                         vep_genes = []
@@ -4621,6 +5259,7 @@ def analyze_variant():
             "user_gene": gene,
             "c_dot": c_dot,
             "transcript": target_transcript or "",
+            "target_transcript_raw": target_transcript_raw or target_transcript or "",
             "hgvs_dna_kind": hgvs_dna_kind,
             "noncoding_track": noncoding_track,
             "consequence": "unknown",
@@ -4948,30 +5587,40 @@ def analyze_variant():
             parsed_data['pangolin_dp_sl'] = ""
         
             try:
-                # Target specific transcript to bypass minus-strand reference phase errors in Ensembl
-                hgvs_target = _vep_hgvs_query(target_transcript, c_dot, effective_gene) or f"{effective_gene}:{c_dot}"
-                vep_url = f"https://rest.ensembl.org/vep/human/hgvs/{urllib.parse.quote(hgvs_target, safe='')}?NMD=1&Protein=1&hgvs=1&refseq=1&mane=1&canonical=1&numbers=1&vcf_string=1"
-                vep_response = http_session.get(vep_url, timeout=120)
-                
-                if vep_response.status_code == 400:
+                # Versioned NM → versionless NM → ENST. Never GENE:c. for a
+                # requested accession: that locus can be a different isoform.
+                _tx_raw_vep = target_transcript_raw or target_transcript
+                _tx_required = _is_transcript_accession(_tx_raw_vep)
+                _vep_queries = vep_hgvs_attempt_list(
+                    _tx_raw_vep,
+                    c_dot,
+                    "" if _tx_required else effective_gene,
+                    parsed_data.get('ensembl_transcript_id') or mapped_enst or '',
+                )
+                vep_response, hgvs_target = _vep_fetch_first(
+                    http_session,
+                    _vep_queries,
+                    "NMD=1&Protein=1&hgvs=1&refseq=1&mane=1&canonical=1&numbers=1&vcf_string=1",
+                )
+                _mismatch = _vep_reference_mismatch(vep_response)
+                if _mismatch:
+                    return jsonify({"error": f"Invalid Variant Reference: {_mismatch}"}), 400
+                if (vep_response is None or vep_response.status_code != 200) and _tx_required:
+                    _status = getattr(vep_response, 'status_code', 0) or 503
+                    _body = ""
                     try:
-                        err_txt = vep_response.json().get('error', '')
-                        if 'does not match reference allele' in err_txt:
-                            return jsonify({"error": f"Invalid Variant Reference: {err_txt}"}), 400
-                    except: pass
-                    
-                if vep_response.status_code != 200 and target_transcript:
-                    vep_url = f"https://rest.ensembl.org/vep/human/hgvs/{urllib.parse.quote(f'{effective_gene}:{c_dot}', safe='')}?NMD=1&Protein=1&hgvs=1&refseq=1&mane=1&canonical=1&numbers=1&vcf_string=1"
-                    vep_response = http_session.get(vep_url, timeout=120)
-                    
-                    if vep_response.status_code == 400:
-                        try:
-                            err_txt = vep_response.json().get('error', '')
-                            if 'does not match reference allele' in err_txt:
-                                return jsonify({"error": f"Invalid Variant Reference: {err_txt}"}), 400
-                        except: pass
-                    
-                if vep_response.status_code != 200:
+                        _body = (vep_response.text or "")[:300] if vep_response is not None else ""
+                    except Exception:
+                        _body = ""
+                    return jsonify({
+                        "error": (
+                            f"Ensembl VEP failed for {hgvs_target or _tx_raw_vep}:{c_dot} "
+                            f"(HTTP {_status}). {_body} "
+                            "Gene-level HGVS was not used, because it can place a different isoform."
+                        )
+                    }), 502
+
+                if vep_response is not None and vep_response.status_code != 200:
                     err_body = ""
                     try:
                         err_body = (vep_response.text or "")[:300]
@@ -4980,7 +5629,9 @@ def analyze_variant():
                     parsed_data["debug_vep"] = f"HTTP {vep_response.status_code}: {err_body}"
                     print(f"DEBUG: VEP HTTP {vep_response.status_code}: {err_body}", flush=True)
 
-                if vep_response.status_code == 200:
+                if vep_response is not None and vep_response.status_code == 200:
+                    parsed_data['vep_hgvs_query'] = hgvs_target
+                    parsed_data['vep_transcript_locus_ok'] = True
                     vep_data = vep_response.json()
                     if vep_data and len(vep_data) > 0:
                         parsed_data['grch38_chrom'] = vep_data[0].get('seq_region_name', '')
@@ -5110,7 +5761,16 @@ def analyze_variant():
                             
                             parsed_data['snpeff_cds_pos'] = best_t_dict.get('cds_start') or best_t_dict.get('cds_end')
                             parsed_data['snpeff_cdna_pos'] = best_t_dict.get('cdna_start') or best_t_dict.get('cdna_end')
-                            parsed_data['ensembl_transcript_id'] = best_transcript_id
+                            _stored_tx = str(best_transcript_id or '')
+                            _mane_tx = str((best_t_dict or {}).get('mane_select') or '')
+                            # The NM row can outscore its ENST twin. Sequence and exon
+                            # coordinates have to stay on the ENST (lookup/id rejects NM_).
+                            if (
+                                not _stored_tx.upper().startswith('ENST')
+                                and _mane_tx.upper().startswith('ENST')
+                            ):
+                                _stored_tx = _mane_tx
+                            parsed_data['ensembl_transcript_id'] = _stored_tx.split('.')[0]
                         
                             if start_pos:
                                 effective_start_pos = float(start_pos)
@@ -5691,12 +6351,36 @@ def analyze_variant():
                 parsed_data['spliceai_emg_ds_snapshot'] = emg_ds_snap
                 _apply_emg_spliceai_ds_only(parsed_data, emg_sai)
                 print("DEBUG: SpliceAI DS staged from EMG paste — querying Broad for authoritative Δbp")
+        _tx_raw_sai = target_transcript_raw or target_transcript
+        _tx_required_sai = _is_transcript_accession(_tx_raw_sai)
+        if _tx_required_sai:
+            # Runs even after an earlier Broad ping. A moved locus clears spliceai_fetched.
+            if _reconcile_grch38_coords_via_vep_hgvs(
+                parsed_data, http_session, _tx_raw_sai, c_dot, effective_gene,
+            ):
+                parsed_data['vep_transcript_locus_ok'] = True
+            elif not parsed_data.get('vep_transcript_locus_ok'):
+                return jsonify({
+                    "error": (
+                        f"Ensembl VEP could not anchor {_tx_raw_sai}:{c_dot}. "
+                        "Gene-level HGVS was not used, because it can place a different isoform."
+                    )
+                }), 502
         if not parsed_data.get('spliceai_fetched', False):
             try:
                 import re
                 spliceai_fmt = None
-                vep_anchored = False
-                if target_transcript and target_transcript.startswith('NM_'):
+                vep_anchored = bool(
+                    parsed_data.get('vep_transcript_locus_ok')
+                    and parsed_data.get('grch38_chrom')
+                    and parsed_data.get('grch38_start')
+                )
+                if (
+                    not vep_anchored
+                    and not _tx_required_sai
+                    and target_transcript
+                    and str(target_transcript).upper().startswith(('NM_', 'NR_', 'ENST'))
+                ):
                     vep_anchored = _reconcile_grch38_coords_via_vep_hgvs(
                         parsed_data, http_session, target_transcript, c_dot, effective_gene,
                     )
@@ -5806,13 +6490,17 @@ def analyze_variant():
             except Exception as e:
                 print(f"SpliceAI Broad API Error: {e}")
 
-        # Last resort: Ensembl VEP HGVS → chr-pos-ref-alt → Broad SpliceAI (covers SNVs when ClinVar genomic missing / regex failed)
-        if not parsed_data.get('spliceai_fetched', False):
+        # Last resort when no accession was requested. A named NM_/NR_/ENST
+        # already failed closed above — do not substitute GENE:c.
+        if not parsed_data.get('spliceai_fetched', False) and not _tx_required_sai:
             try:
-                hgvs_q = _vep_hgvs_query(target_transcript, c_dot, effective_gene) or f"{effective_gene}:{c_dot}"
-                vep_fb = f"https://rest.ensembl.org/vep/human/hgvs/{urllib.parse.quote(hgvs_q, safe='')}?canonical=1&vcf_string=1"
-                vresp = http_session.get(vep_fb, timeout=120)
-                if vresp.status_code == 200 and vresp.json():
+                _fb_queries = vep_hgvs_attempt_list(
+                    target_transcript_raw or target_transcript, c_dot, effective_gene,
+                )
+                vresp, _fb_q = _vep_fetch_first(
+                    http_session, _fb_queries, "canonical=1&vcf_string=1"
+                )
+                if vresp is not None and vresp.status_code == 200 and vresp.json():
                     vd0 = vresp.json()[0]
                     fb_chrom = str(vd0.get('seq_region_name', ''))
                     if fb_chrom and not fb_chrom.startswith('chr'):
@@ -5963,8 +6651,17 @@ def analyze_variant():
                                         enst_id = clean_enst
                                         break
                         except: pass
-                        
+                    if str(clean_enst or '').startswith('ENST'):
+                        parsed_data['ensembl_transcript_id'] = str(clean_enst).split('.')[0]
+
                     coding_exons = parsed_data.get('coding_exons')
+                    _mrna_coords = bool(
+                        coding_exons
+                        and not _coding_exon_row_is_genomic(coding_exons[0], parsed_data)
+                    )
+                    if _mrna_coords and str(clean_enst or '').startswith('ENST'):
+                        if _install_ensembl_genomic_exons(parsed_data, http_session, clean_enst):
+                            coding_exons = parsed_data.get('coding_exons')
                     if not coding_exons:
                         exon_url = f"https://rest.ensembl.org/lookup/id/{clean_enst}?expand=1"
                         print(f"DEBUG: Requesting Ensembl Exons -> {exon_url}")
@@ -6566,6 +7263,11 @@ def analyze_variant():
         _apply_exon_skip_truncation_as_primary(parsed_data)
         _finalize_splice_report_narratives(parsed_data)
         _restore_coding_indel_frameshift_readout(parsed_data)
+        try:
+            from vc_engine.junction_del import apply_junction_partial_exon_primary
+            apply_junction_partial_exon_primary(parsed_data, http_session)
+        except Exception as _jdel_err:
+            print(f"[junction del] {_jdel_err}")
         # Unified 5-Prime Start Loss Logic Integration
         current_cons = parsed_data.get('consequence', '')
         p_start = parsed_data.get('protein_start', 0)
@@ -6626,10 +7328,14 @@ def analyze_variant():
                         total_len = len(seq)
                         
                         if total_len > 0:
-                            # Search for the next in-frame Met after the abolished initiator (index 0).
-                            next_m_raw = seq.find('M', 1)
-                            next_m = next_m_raw + 1 if next_m_raw != -1 else -1
+                            # Start-loss: the next AUG after Met1.
+                            # Nonsense/frameshift: the next AUG after the PTC.
+                            # APC p.Glu19Ter has Met18 upstream of the stop; that
+                            # residue is already translated and is not a re-initiation site.
                             early_fs = current_cons in ('nonsense', 'frameshift')
+                            after_aa = _reinitiation_after_aa(parsed_data) if early_fs else 1
+                            next_m_raw = seq.find('M', after_aa)
+                            next_m = next_m_raw + 1 if next_m_raw != -1 else -1
 
                             if next_m != -1:
                                 t_frac = start_loss_fraction_from_next_met(next_m, total_len)
@@ -6637,23 +7343,29 @@ def analyze_variant():
                                 parsed_data['next_methionine_position'] = next_m
                                 pct = round(t_frac * 100, 1)
                                 if early_fs:
-                                    # Structural NMD (already in nmd_decision_basis) stays primary.
-                                    # Next-Met is the re-initiation line, not a replacement.
+                                    # 5′ rule owns this call. <10% to the next Met is
+                                    # re-initiation: NMD is not predicted, and upstream
+                                    # P/LP plus HGMD are reviewed. ≥10% stays a severe
+                                    # N-terminal loss; the exon-junction sentence can remain.
                                     if is_start_loss_reinit_viable(t_frac):
+                                        parsed_data['nmd_escape'] = True
                                         sop = (
-                                            f"If a transcript escapes NMD, translation may re-initiate at the "
-                                            f"next in-frame Methionine (aa {next_m}): N-terminal loss {pct}% of the "
-                                            f"{total_len}-amino-acid protein (<10% re-initiation pathway)."
+                                            f"5′ re-initiation: the next in-frame Methionine (aa {next_m}) "
+                                            f"removes {pct}% of the {total_len}-amino-acid protein (<10%). "
+                                            f"NMD is not predicted. Upstream P/LP and HGMD are reviewed."
                                         )
+                                        parsed_data['next_met_sop_line'] = sop
+                                        parsed_data['nmd_decision_basis'] = sop
+                                        parsed_data['nmd_math'] = sop
                                     else:
                                         sop = (
                                             f"If a transcript escapes NMD, the next in-frame Methionine "
                                             f"(aa {next_m}) is an N-terminal loss of {pct}% of the "
                                             f"{total_len}-amino-acid protein (≥10% — severe N-terminal truncation)."
                                         )
-                                    parsed_data['next_met_sop_line'] = sop
-                                    basis = (parsed_data.get('nmd_decision_basis') or '').strip()
-                                    parsed_data['nmd_math'] = f"{basis} {sop}".strip() if basis else sop
+                                        parsed_data['next_met_sop_line'] = sop
+                                        basis = (parsed_data.get('nmd_decision_basis') or '').strip()
+                                        parsed_data['nmd_math'] = f"{basis} {sop}".strip() if basis else sop
                                 else:
                                     parsed_data['nmd_escape'] = is_start_loss_reinit_viable(t_frac)
                                     if is_start_loss_reinit_viable(t_frac):
@@ -6839,15 +7551,25 @@ def analyze_variant():
         _apply_stop_lost_readthrough(parsed_data)
         sync_truncation_fraction_from_ptc(parsed_data)
         current_csq_nmd = parsed_data.get('consequence', '')
+        try:
+            _five_frac = float(parsed_data.get('nmd_escape_truncation_fraction') or 0)
+        except (TypeError, ValueError):
+            _five_frac = 0.0
         is_start_loss_escape = (
             (
                 current_csq_nmd == 'start_lost'
                 or parsed_data.get('early_oof_exon_skip_next_met')
                 or parsed_data.get('met_reinitiation')
             )
-            and is_start_loss_reinit_viable(trunc_frac)
+            and is_start_loss_reinit_viable(_five_frac)
         )
         needs_downstream_plp = _needs_downstream_clinvar_plp(parsed_data)
+        needs_scrambled_plp = _needs_scrambled_region_plp(parsed_data)
+        scrambled_lo, scrambled_hi = (
+            _scrambled_region_bounds(parsed_data) if needs_scrambled_plp else (0, 0)
+        )
+        _scrambled_seen = set()
+        _scrambled_plp_accum = []
 
         if needs_downstream_plp or is_start_loss_escape:
             if not parsed_data.get('has_downstream_pathogenic') and not parsed_data.get('has_upstream_pathogenic'):
@@ -6999,25 +7721,45 @@ def analyze_variant():
                                         }
                                     )
 
-                            for pos_val in pos_vals_to_check:
-                                if (
-                                    is_start_loss_escape
-                                    and next_m_pos > 0
-                                    and pos_val < next_m_pos
-                                ):
-                                    dedupe_key = str(variant_id_hit or accession or formatted_pathogenic_str)
-                                    if dedupe_key not in _upstream_seen:
-                                        _upstream_seen.add(dedupe_key)
-                                        _upstream_plp_accum.append(
-                                            {
-                                                'label': formatted_pathogenic_str,
-                                                'link': clinvar_portal_url(link_id) if link_id else '',
-                                                'clinvar_vid': cv_vid,
-                                                'position': pos_val,
-                                                'source': 'clinvar',
-                                                'c_dot_norm': _norm_c_dot_for_upstream_dedupe(c_notation),
-                                            }
-                                        )
+                            qual_scram = [
+                                p for p in pos_vals_to_check
+                                if needs_scrambled_plp and scrambled_lo <= p <= scrambled_hi
+                            ]
+                            if qual_scram:
+                                dk_sc = str(variant_id_hit or accession or formatted_pathogenic_str)
+                                if dk_sc not in _scrambled_seen:
+                                    _scrambled_seen.add(dk_sc)
+                                    _scrambled_plp_accum.append(
+                                        {
+                                            'label': formatted_pathogenic_str,
+                                            'link': clinvar_portal_url(link_id) if link_id else '',
+                                            'clinvar_vid': cv_vid,
+                                            'position': min(qual_scram),
+                                            'source': 'clinvar',
+                                            'c_dot_norm': _norm_c_dot_for_upstream_dedupe(c_notation),
+                                        }
+                                    )
+
+                            cdot_aa = _coding_aa_from_cdot(c_notation)
+                            if (
+                                is_start_loss_escape
+                                and next_m_pos > 0
+                                and cdot_aa is not None
+                                and cdot_aa < next_m_pos
+                            ):
+                                dedupe_key = str(variant_id_hit or accession or formatted_pathogenic_str)
+                                if dedupe_key not in _upstream_seen:
+                                    _upstream_seen.add(dedupe_key)
+                                    _upstream_plp_accum.append(
+                                        {
+                                            'label': formatted_pathogenic_str,
+                                            'link': clinvar_portal_url(link_id) if link_id else '',
+                                            'clinvar_vid': cv_vid,
+                                            'position': cdot_aa,
+                                            'source': 'clinvar',
+                                            'c_dot_norm': _norm_c_dot_for_upstream_dedupe(c_notation),
+                                        }
+                                    )
 
                         if _downstream_plp_accum:
                             _downstream_plp_accum.sort(
@@ -7051,12 +7793,19 @@ def analyze_variant():
                 if nm_h > 0:
                     merged_hits = list(parsed_data.get("upstream_pathogenic_hits") or [])
                     _merge_hgmd_upstream_hits(merged_hits, effective_gene, nm_h)
+                    merged_hits = [h for h in merged_hits if _hit_upstream_of_next_met(h, nm_h)]
                     merged_hits.sort(
                         key=lambda x: (
                             int(x.get("position") or 0),
                             str(x.get("source") or ""),
                         )
                     )
+                    if not merged_hits:
+                        parsed_data["upstream_pathogenic_hits"] = []
+                        parsed_data["has_upstream_pathogenic"] = False
+                        parsed_data["auto_upstream_pathogenic"] = False
+                        parsed_data.pop("upstream_pathogenic_string", None)
+                        parsed_data.pop("auto_upstream_pathogenic_link", None)
                     if merged_hits:
                         parsed_data["upstream_pathogenic_hits"] = merged_hits
                         parsed_data["has_upstream_pathogenic"] = True
@@ -7090,6 +7839,19 @@ def analyze_variant():
             _finalize_plp_region_links(parsed_data, effective_gene)
             if needs_downstream_plp:
                 _finalize_downstream_plp_scan_metadata(parsed_data, effective_gene)
+            if needs_scrambled_plp and scrambled_lo > 0:
+                sm = list(_scrambled_plp_accum)
+                _merge_hgmd_skipped_exon_hits(sm, effective_gene, scrambled_lo, scrambled_hi)
+                kept = []
+                for hit in sm:
+                    try:
+                        pos = int(hit.get("position") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if scrambled_lo <= pos <= scrambled_hi:
+                        kept.append(hit)
+                parsed_data["scrambled_pathogenic_hits"] = kept
+                _finalize_scrambled_plp_scan_metadata(parsed_data, effective_gene)
 
             uh = parsed_data.get("upstream_pathogenic_hits")
             if uh and parsed_data.get("nmd_math"):
@@ -7150,7 +7912,8 @@ def analyze_variant():
         # Exon-internal frameshift keeps its product sentence. Do not append
         # whole-exon-skip SOP logic on top of it.
         if (
-            not _partial_exon_internal_frameshift(parsed_data)
+            not parsed_data.get("junction_partial_exon_primary")
+            and not _partial_exon_internal_frameshift(parsed_data)
             and _sif is not None
             and _sfl is not None
         ):
@@ -7323,6 +8086,33 @@ def analyze_variant():
                             if chosen_ann is not None:
                                 pos_rows.append((chosen_ann, _ann_protein_position(chosen_ann)))
 
+                        _del_span_rows = (
+                            _inframe_deleted_aa_bounds(parsed_data)
+                            if target_is_inframe else None
+                        )
+                        if _del_span_rows and (
+                            _del_span_rows[0] != target_pos or _del_span_rows[1] != target_pos
+                        ):
+                            seen_pos = set()
+                            for row in pos_rows:
+                                try:
+                                    seen_pos.add(int(row[1]))
+                                except (TypeError, ValueError):
+                                    pass
+                            for ann in ann_full:
+                                if target_tx_base and not _ann_matches_target_tx(ann):
+                                    continue
+                                span_pos = _ann_protein_position(ann)
+                                try:
+                                    span_pos = int(span_pos)
+                                except (TypeError, ValueError):
+                                    continue
+                                if span_pos in seen_pos:
+                                    continue
+                                if _del_span_rows[0] <= span_pos <= _del_span_rows[1]:
+                                    pos_rows.append((ann, span_pos))
+                                    seen_pos.add(span_pos)
+
                         for row in pos_rows:
                             if len(row) == 3:
                                 a, p_pos, clinvar_p = row[0], row[1], row[2]
@@ -7441,8 +8231,16 @@ def analyze_variant():
                                                     "hgvs_p": p_hgvs_p,
                                                     "vid": str(vid_val2),
                                                 }
-                            if target_is_inframe and p_pos == target_pos:
-                                parsed_data['inframe_overlap_pathogenic'] = True
+                            _del_span = (
+                                _inframe_deleted_aa_bounds(parsed_data)
+                                if target_is_inframe else None
+                            )
+                            if target_is_inframe and (
+                                (_del_span and _del_span[0] <= p_pos <= _del_span[1])
+                                or (not _del_span and p_pos == target_pos)
+                            ):
+                                if not _clinvar_hit_is_this_variant(parsed_data, cv_hit):
+                                    parsed_data['inframe_overlap_pathogenic'] = True
                     
                     if len(hotspot_variants) >= 3:
                         parsed_data['internal_hotspot'] = hotspot_variants
@@ -7451,6 +8249,11 @@ def analyze_variant():
                 
             except Exception as e:
                 print(f"Predictive DB Auto-Lookup Error: {e}")
+
+            try:
+                _run_inframe_deleted_region_plp_scan(parsed_data, effective_gene)
+            except Exception as _ifr_err:
+                print(f"In-frame deleted-region P/LP scan error: {_ifr_err}")
 
         # Collagen Gly-X-Y motif scan — COL missense/indels etc. (not in-frame exon skip)
         _col_anchor = locals().get('target_pos')
@@ -7811,7 +8614,7 @@ def analyze_variant():
         if target_transcript and target_transcript.upper().startswith(("NM_", "NR_")):
             if len(parsed_data.get("refseq_nm_synonyms") or []) < 2:
                 _sup_syn = _fetch_vep_refseq_synonyms_supplemental(
-                    http_session, target_transcript, c_dot
+                    http_session, target_transcript_raw or target_transcript, c_dot
                 )
                 _merge_into_parsed_refseq_synonyms(parsed_data, _sup_syn)
             _ensure_user_nm_on_refseq_synonyms(parsed_data, target_transcript, c_dot)
@@ -7849,6 +8652,7 @@ def analyze_variant():
                     parsed_data['hgmd_excel_pmids'] = list(GLOBAL_HGMD_PMIDS.get(hgmd_key, []))
                     _hgmd_matched_key = hgmd_key
                     break
+            _fold_inframe_deleted_hgmd_pmids(parsed_data)
         except Exception as hgmd_err:
             print(f"HGMD Index Collision Error: {hgmd_err}")
         try:
@@ -7871,9 +8675,15 @@ def analyze_variant():
 
         _hgmd_mut_q = c_dot
         for _p in parsed_data.get("refseq_nm_synonyms") or []:
-            if (_p.get("mane_select") or "").strip() and (_p.get("hgvs_c") or "").strip():
-                _hgmd_mut_q = _p["hgvs_c"]
-                break
+            _syn_c = (_p.get("hgvs_c") or "").strip()
+            if not (_p.get("mane_select") or "").strip() or not _syn_c:
+                continue
+            if not _synonym_is_same_genomic_snv(
+                c_dot, parsed_data.get("hgvs_p") or "", _syn_c, _p.get("hgvs_p") or "",
+            ):
+                continue
+            _hgmd_mut_q = _syn_c
+            break
         # Prefer the c. form that actually hit the spreadsheet (isoform synonym /
         # short del) so the Classic HGMD link lands on the curated row.
         if _hgmd_matched_key:
@@ -7892,13 +8702,14 @@ def analyze_variant():
 
         # Local Literature Index (supplement cohorts) — mutation search + HGMD PMID overlap
         try:
-            _extra_c = []
+            _extra_c = _synonym_c_dots_for_allelic_search(
+                parsed_data.get("refseq_nm_synonyms") or [],
+                c_dot,
+                parsed_data.get("hgvs_p") or "",
+            )
             _extra_p = []
             for _syn in parsed_data.get("refseq_isoform_maps") or []:
-                _sc = str(_syn.get("hgvs_c") or "").strip()
                 _sp = str(_syn.get("hgvs_p") or "").strip()
-                if _sc:
-                    _extra_c.append(_sc)
                 if _sp:
                     _extra_p.append(_sp)
             parsed_data["literature_index"] = search_lit_index(
@@ -8060,6 +8871,11 @@ def analyze_variant():
             _restore_coding_indel_frameshift_readout(parsed_data)
         except Exception as _nmd_backfill_err:
             print(f"[nmd/ptc backfill] {_nmd_backfill_err}")
+        try:
+            from vc_engine.junction_del import apply_junction_partial_exon_primary
+            apply_junction_partial_exon_primary(parsed_data, http_session)
+        except Exception as _jdel_late_err:
+            print(f"[junction del] {_jdel_late_err}")
 
         # Universal Logic Explanation Generator
         try:
@@ -8400,6 +9216,7 @@ def analyze_variant():
         # failed, hydrate + ClinVar skip scan must run again before panels build.
         try:
             _ensure_skipped_exon_interval_and_plp_scan(parsed_data, effective_gene, http_session)
+            _run_inframe_deleted_region_plp_scan(parsed_data, effective_gene)
         except Exception as _skip_late_err:
             print(f"late skipped-exon PLP hydrate: {_skip_late_err}")
 

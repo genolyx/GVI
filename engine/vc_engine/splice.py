@@ -18,12 +18,19 @@ import html
 
 from flask import render_template
 
-from vc_engine.hgvs import _AA_ONE_TO_THREE, _hgvs_c_dot_alleles_equal, _parse_missense_substitution_hgvs_p
+from vc_engine.hgvs import (
+    _AA_ONE_TO_THREE,
+    _hgvs_c_dot_alleles_equal,
+    _is_transcript_accession,
+    _parse_missense_substitution_hgvs_p,
+    vep_hgvs_attempt_list,
+)
 from vc_engine.spliceai import _parse_spliceai_dp
 from vc_engine.clinvar import clinvar_portal_url
 from vc_engine.regions import (
     _deleted_exon_analysis_evidence_html,
     _downstream_plp_hits_markup,
+    _scrambled_plp_hits_markup,
     _finalize_plp_region_links,
     _skipped_exon_plp_hits_markup,
     _skipped_exon_plp_scan_banner_html,
@@ -103,6 +110,12 @@ def _append_splice_product_logic_sections(sections, parsed_data, include_deep_in
 
     if _cry and not _suppress_cry and not _sfm_has_gain:
         parts.append(f"<b>Cryptic narrative:</b> {_cry}")
+
+    summary = (parsed_data.get('competing_isoform_summary_html') or '').strip()
+    if not summary and parsed_data.get('spliceai_competing_splice_isoforms'):
+        summary = _competing_isoform_summary_html(parsed_data)
+    if summary and not _di_products:
+        parts.append(summary)
 
     if _sfm and not _di_products:
         parts.append(_strip_html_trailing_breaks(_sfm))
@@ -265,7 +278,19 @@ def _append_truncation_nmd_sections(
                     "despite NMD escape (PVS1 pathway)."
                 )
 
-    if early_fs or coding_fs_primary:
+    if early_fs and not coding_fs_primary and is_start_loss_reinit_viable(float(trunc_frac or 0)):
+        # <10% next-Met is re-initiation. The exon-junction NMD sentence is not the call.
+        lines = [
+            ln for ln in lines
+            if "predicted to trigger NMD" not in ln and not ln.strip().startswith("NMD predicted")
+        ]
+        sop = (parsed_data.get('next_met_sop_line') or '').strip()
+        if sop and not any(
+            '5′ re-initiation' in ln or "5' re-initiation" in ln or 'N-terminal loss' in ln
+            for ln in lines
+        ):
+            lines.insert(0, sop)
+    elif early_fs or coding_fs_primary:
         # Structural exon-junction NMD is the first line. Frameshift PTC geometry
         # is next. Next-Met is an added SOP line and must not be the only line.
         if nmd_basis and not any(nmd_basis[:48] in ln for ln in lines):
@@ -303,6 +328,17 @@ def _append_truncation_nmd_sections(
         if expl:
             lines.append(expl)
 
+    from vc_engine.regions import _needs_scrambled_region_plp, _scrambled_region_bounds
+
+    if _needs_scrambled_region_plp(parsed_data):
+        slo, shi = _scrambled_region_bounds(parsed_data)
+        scramble_line = (
+            f"C-terminus aa {slo}–{shi} is scrambled (new reading frame until the novel stop), "
+            "not a clean deletion."
+        )
+        if not any("new reading frame" in ln for ln in lines):
+            lines.append(scramble_line)
+
     if lines:
         sections.append(("Truncation & NMD", _logic_lines_block(*lines)))
 
@@ -310,7 +346,12 @@ def _append_truncation_nmd_sections(
 def _append_nmd_escape_clinical_context(
     sections, parsed_data, trunc_frac, is_start_loss, is_trunc,
 ):
-    from vc_engine.regions import _downstream_plp_anchor_aa, _needs_downstream_clinvar_plp
+    from vc_engine.regions import (
+        _downstream_plp_anchor_aa,
+        _needs_downstream_clinvar_plp,
+        _needs_scrambled_region_plp,
+        _scrambled_region_bounds,
+    )
 
     if (
         is_trunc
@@ -319,15 +360,46 @@ def _append_nmd_escape_clinical_context(
     ):
         anchor = _downstream_plp_anchor_aa(parsed_data)
         pct = round(trunc_frac * 100, 1) if trunc_frac and trunc_frac > 0 else None
+        chunks = []
+        if _needs_scrambled_region_plp(parsed_data) or parsed_data.get("scrambled_plp_scan_performed"):
+            slo, shi = _scrambled_region_bounds(parsed_data)
+            if not slo:
+                slo = parsed_data.get("scrambled_aa_lo") or slo
+                shi = parsed_data.get("scrambled_aa_hi") or shi
+            if parsed_data.get("auto_scrambled_pathogenic"):
+                hits = parsed_data.get("scrambled_pathogenic_hits") or []
+                n = len(hits)
+                cv_n = sum(
+                    1 for hit in hits
+                    if str(hit.get("source") or "clinvar").lower() != "hgmd"
+                )
+                hg_n = n - cv_n
+                if cv_n and hg_n:
+                    split = f" ({cv_n} ClinVar, {hg_n} HGMD)"
+                else:
+                    split = ""
+                scramble_body = (
+                    f"{n} ClinVar/HGMD P/LP in the scrambled C-terminus "
+                    f"(aa {slo}–{shi}, before novel stop {anchor}){split}. "
+                    "That stretch is a new reading frame, not a clean deletion."
+                )
+                ext_s = _scrambled_plp_hits_markup(parsed_data)
+                if ext_s:
+                    scramble_body += ext_s
+                chunks.append(scramble_body)
+            elif parsed_data.get("scrambled_plp_scan_performed"):
+                chunks.append(
+                    f"No ClinVar/HGMD P/LP in the scrambled C-terminus (aa {slo}–{shi}). "
+                    "That stretch is a new reading frame until the novel stop, not a clean deletion."
+                )
         if parsed_data.get('auto_downstream_pathogenic'):
             pct_s = f" ({pct}% C-terminal loss)" if pct is not None else ""
-            body = f"ClinVar: P/LP variant(s) downstream of the novel PTC (aa {anchor}){pct_s}."
+            down_body = f"ClinVar: P/LP variant(s) downstream of the novel PTC (aa {anchor}){pct_s}."
             ext_d = _downstream_plp_hits_markup(parsed_data)
             if ext_d:
-                body += ext_d
-            sections.append(("Clinical context", body))
-            return
-        if parsed_data.get('downstream_plp_scan_performed') and anchor > 0:
+                down_body += ext_d
+            chunks.append(down_body)
+        elif parsed_data.get('downstream_plp_scan_performed') and anchor > 0:
             if parsed_data.get('protein_extension') or (trunc_frac and trunc_frac < 0):
                 pct_line = (
                     parsed_data.get('protein_extension_explanation')
@@ -346,14 +418,13 @@ def _append_nmd_escape_clinical_context(
                     f' <a href="{search_link}" target="_blank" rel="noopener noreferrer" '
                     f'style="color:#fbbf24;text-decoration:underline;">ClinVar P/LP catalogue</a>'
                 )
-            sections.append((
-                "Clinical context",
-                _logic_lines_block(
-                    f"No ClinVar P/LP variants downstream of the novel PTC (protein position &gt; {anchor}) "
-                    "among gene P/LP entries scanned.",
-                    pct_line,
-                ) + link_html,
-            ))
+            chunks.append(
+                "No ClinVar/HGMD P/LP after the new stop.<br>"
+                + _logic_lines_block(pct_line)
+                + link_html
+            )
+        if chunks:
+            sections.append(("Clinical context", "<br>".join(chunks)))
             return
 
     if not (
@@ -616,21 +687,44 @@ def _early_frameshift_next_met_display(parsed_data):
     return bool(rank <= 0 and anchor and anchor <= 200)
 
 
+def _reinitiation_after_aa(parsed_data):
+    """1-based residue the re-initiation scan starts after.
+
+    Start-loss searches after the initiator. A nonsense or frameshift searches
+    after the PTC: a methionine between Met1 and that stop has already been
+    translated (APC p.Glu19Ter must not report Met18).
+    """
+    cons = str((parsed_data or {}).get("consequence") or "")
+    if cons == "start_lost":
+        return 1
+    for key in ("novel_stop_aa", "protein_start"):
+        try:
+            n = int((parsed_data or {}).get(key) or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 1:
+            return n
+    return 1
+
+
 def _next_original_frame_met_aa(parsed_data, http_session=None):
-    """Next in-frame Met after aa 1 on the reference CDS. -1 when none exists."""
+    """Next original-frame Met after the PTC (or after Met1 for start-loss). -1 when none exists."""
+    after = _reinitiation_after_aa(parsed_data)
     cds = (parsed_data or {}).get("cds_seq") or ""
     if not cds and http_session is not None:
         cds = _ensure_cds_seq(parsed_data, http_session) or ""
     seq = re.sub(r"[^ACGT]", "", str(cds or "").upper())
-    pos = 3
+    pos = max(int(after), 1) * 3
     while pos + 2 < len(seq):
         if seq[pos:pos + 3] == "ATG":
             return (pos // 3) + 1
         pos += 3
-    if http_session is None:
+    if http_session is None and not seq:
         return None
+    if seq:
+        return -1
     enst = str((parsed_data or {}).get("ensembl_transcript_id") or "").split(".")[0]
-    if not enst.startswith("ENST"):
+    if not enst.startswith("ENST") or http_session is None:
         return None
     try:
         resp = http_session.get(
@@ -643,7 +737,7 @@ def _next_original_frame_met_aa(parsed_data, http_session=None):
         protein = (resp.json() or {}).get("seq") or ""
     except Exception:
         return None
-    found = protein.find("M", 1)
+    found = protein.find("M", max(int(after), 1))
     return (found + 1) if found != -1 else -1
 
 
@@ -1821,6 +1915,8 @@ def _hydrate_exon_skip_truncation_metrics(parsed_data):
 
 def _whole_exon_skip_primary_resolved(parsed_data):
     """True when whole-exon skip structural math is the primary splice readout."""
+    if parsed_data.get("junction_partial_exon_primary"):
+        return False
     cg = parsed_data.get('cryptic_gain_outcome') or {}
     if parsed_data.get('splice_viz_exon_internal_cryptic') and not cg.get('whole_exon_skip'):
         return False
@@ -2155,6 +2251,8 @@ def _suppress_start_loss_nmd_for_exon_skip_primary(parsed_data):
     Met residues mapped inside the skipped exon are removed on the loss product and must
     not be treated as downstream re-initiation sites.
     """
+    if parsed_data.get("junction_partial_exon_primary"):
+        return
     if not _whole_exon_skip_primary_resolved(parsed_data):
         return
     if _coding_indel_frameshift_owns_truncation(parsed_data):
@@ -2187,6 +2285,8 @@ def _apply_exon_skip_truncation_as_primary(parsed_data):
     Mirror whole-exon skip (OOF) PTC into canonical truncation fields when skip is the
     primary splice product — not a stale SnpEff/junction placeholder from pre-splice init.
     """
+    if parsed_data.get("junction_partial_exon_primary"):
+        return
     if _coding_indel_frameshift_owns_truncation(parsed_data):
         relock_exonic_indel_frameshift_fields(parsed_data)
         _label_coding_fs_splice_as_product2(parsed_data)
@@ -2791,6 +2891,9 @@ def _build_splice_variant_intro_short(parsed_data, gene, c_dot):
     One-line Logic Explanation opener for splice variants.
     Uses resolved junction / exon-skip geometry — not stale SnpEff exon ranks.
     """
+    if parsed_data.get("junction_partial_exon_primary"):
+        from vc_engine.junction_del import junction_intro_sentence
+        return junction_intro_sentence(parsed_data, gene, c_dot)
     vex = parsed_data.get('variant_exon')
     vex_s = str(vex) if vex is not None else '?'
     c_dot_s = (c_dot or parsed_data.get('c_dot') or '').strip()
@@ -4107,15 +4210,8 @@ def _resolve_cryptic_splice_outcome(
         # VEP HGVS lookup so the resolver never silently bails on missing alleles.
         if (len(ref_allele) != 1 or len(alt_allele) != 1 or ref_allele in ('-', '.') or alt_allele in ('-', '.')) and c_dot:
             try:
-                import urllib.parse as _urlparse
-                _tx = parsed_data.get('refseq_transcript_id') or parsed_data.get('mane_transcript') or parsed_data.get('ensembl_transcript_id')
-                _gene = parsed_data.get('gene_symbol') or parsed_data.get('gene') or ''
-                _hgvs = f"{_tx}:{c_dot}" if _tx else (f"{_gene}:{c_dot}" if _gene else None)
-                if _hgvs:
-                    _vep_url = f"https://rest.ensembl.org/vep/human/hgvs/{_urlparse.quote(_hgvs, safe='')}?content-type=application/json"
-                    _vresp = http_session.get(_vep_url, timeout=20)
-                    if _vresp.status_code == 200 and _vresp.json():
-                        _v0 = _vresp.json()[0]
+                _v0 = _vep_hgvs_record(parsed_data, http_session, c_dot)
+                if _v0:
                         _ale = str(_v0.get('allele_string', '') or '')
                         if '/' in _ale:
                             _ra, _aa = _ale.split('/')[:2]
@@ -4195,6 +4291,9 @@ def _resolve_cryptic_splice_outcome(
                 cryptic_type,
             )
 
+        cx, coding_exons, strand, chrom = _promote_genomic_exon_for_cryptic(
+            http_session, parsed_data, cx, coding_exons, strand, chrom,
+        )
         cx_g_start = cx.get('start')
         cx_g_end = cx.get('end')
         if not cx_g_start or not cx_g_end:
@@ -5685,6 +5784,151 @@ def _reconcile_junction_only_donor(parsed_data, dg, dl):
     _apply_junction_outcome_to_parsed_data(parsed_data, co)
 
 
+def _competing_isoform_side(parsed_data):
+    """Acceptor or donor when both same-side SpliceAI scores are strong."""
+    side = str((parsed_data or {}).get('spliceai_competing_side') or '').lower()
+    if side in ('acceptor', 'donor'):
+        return side
+    ag, al, dg, dl = _spliceai_scores_4(parsed_data or {})
+    acc = _spliceai_acceptor_both_sides_strong(ag, al)
+    don = _spliceai_donor_both_sides_strong(dg, dl)
+    if acc and not don:
+        return 'acceptor'
+    if don and not acc:
+        return 'donor'
+    if acc and don:
+        return 'donor' if max(dg, dl) > max(ag, al) else 'acceptor'
+    return ''
+
+
+def _competing_skip_exon_bp(parsed_data):
+    """Coding length of the exon removed by canonical loss, when the math recorded it."""
+    blobs = (
+        (parsed_data or {}).get('splice_frame_math_exon_skip_ref') or '',
+        (parsed_data or {}).get('splice_frame_math') or '',
+    )
+    for blob in blobs:
+        match = re.search(r'Exon\s+\d+\s+length\s+(\d+)\s*bp', str(blob), re.I)
+        if match:
+            return int(match.group(1))
+    try:
+        rank = int((parsed_data or {}).get('variant_exon') or 0)
+    except (TypeError, ValueError):
+        rank = 0
+    if rank <= 0:
+        return None
+    for cx in (parsed_data or {}).get('coding_exons') or []:
+        try:
+            if int(cx.get('anatomical_rank') or 0) != rank:
+                continue
+            bp = int(cx.get('length_bp') or 0)
+        except (TypeError, ValueError):
+            continue
+        if bp > 0:
+            return bp
+    return None
+
+
+def _competing_gain_shift_nt(parsed_data):
+    co = (parsed_data or {}).get('cryptic_splice_outcome') or {}
+    raw = co.get('shift_nt')
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _competing_gain_hgvs(parsed_data):
+    co = (parsed_data or {}).get('cryptic_splice_outcome') or {}
+    for raw in (co.get('fs_ter_str'), co.get('hgvs_p'), (parsed_data or {}).get('junction_model_hgvs_p')):
+        text = str(raw or '').strip()
+        if not text or text in ('?', 'None'):
+            continue
+        if not text.lower().startswith('p.'):
+            text = 'p.' + text
+        return text
+    return ''
+
+
+def _competing_isoform_bullets(parsed_data):
+    """
+    Two Alamut-style lines. Product 1 is the stronger same-side SpliceAI delta.
+    Empty unless gain and loss at one splice site are both strong.
+    """
+    if not parsed_data:
+        return []
+    if parsed_data.get("junction_partial_exon_primary"):
+        from vc_engine.junction_del import junction_isoform_lines
+        return junction_isoform_lines(parsed_data)
+    side = _competing_isoform_side(parsed_data)
+    if side not in ('acceptor', 'donor'):
+        return []
+    if not parsed_data.get('spliceai_competing_splice_isoforms'):
+        ag, al, dg, dl = _spliceai_scores_4(parsed_data)
+        strong = (
+            _spliceai_acceptor_both_sides_strong(ag, al) if side == 'acceptor'
+            else _spliceai_donor_both_sides_strong(dg, dl)
+        )
+        if not strong:
+            return []
+    ag, al, dg, dl = _spliceai_scores_4(parsed_data)
+    if side == 'acceptor':
+        gain_ds, loss_ds = ag, al
+        gain_tag, loss_tag = 'AG', 'AL'
+        side_name = 'Acceptor'
+    else:
+        gain_ds, loss_ds = dg, dl
+        gain_tag, loss_tag = 'DG', 'DL'
+        side_name = 'Donor'
+    bp = _competing_skip_exon_bp(parsed_data)
+    if bp is not None:
+        loss_frame = 'in-frame' if bp % 3 == 0 else 'frameshift'
+    else:
+        loss_frame = 'in-frame' if parsed_data.get('splice_is_in_frame') else 'frameshift'
+    loss_line = (
+        f"{side_name} loss → whole-exon skip — {loss_frame} "
+        f"({loss_tag} {float(loss_ds):.2f})"
+    )
+    shift = _competing_gain_shift_nt(parsed_data)
+    co = parsed_data.get('cryptic_splice_outcome') or {}
+    resolved_oof = co.get('in_frame_shift') is False
+    if shift is None:
+        gain_line = (
+            f"{side_name} gain — junction not resolved ({gain_tag} {float(gain_ds):.2f})"
+        )
+    else:
+        n = abs(shift)
+        if shift < 0:
+            geom = f"−{n} bp coding / partial exon deletion"
+        elif shift > 0:
+            geom = f"+{n} bp coding / partial exon insertion"
+        else:
+            geom = "0 bp coding"
+        gain_frame = 'frameshift' if (n % 3 != 0 or resolved_oof) else 'in-frame'
+        gain_line = (
+            f"{side_name} shift ({geom}) — {gain_frame} ({gain_tag} {float(gain_ds):.2f})"
+        )
+    hgvs = _competing_gain_hgvs(parsed_data)
+    if hgvs:
+        gain_line += f" — {hgvs}"
+    ordered = [loss_line, gain_line] if loss_ds > gain_ds + 0.01 else [gain_line, loss_line]
+    return [f"Product {idx}: {line}" for idx, line in enumerate(ordered, 1)]
+
+
+def _competing_isoform_summary_html(parsed_data):
+    """Short lead for logic, copy-paste, and the splice products panel. Not a replacement for the math."""
+    lines = _competing_isoform_bullets(parsed_data)
+    if parsed_data.get("junction_partial_exon_primary"):
+        if not lines:
+            return ''
+    elif len(lines) < 2:
+        return ''
+    body = '<br>'.join(html.escape(line) for line in lines)
+    return f"<b>Isoform summary</b><br>{body}"
+
+
 def _competing_splice_product_roles(gain_ds, loss_ds):
     """
     Product 1 = stronger SpliceAI delta at this site; Product 2 = weaker.
@@ -5766,6 +6010,8 @@ def _reconcile_competing_splice(parsed_data, ag, al, mode, dg, dl):
         pd['splice_model_interpretation'] = (
             f"Strong competing SpliceAI deltas ({score_bits}) with no full cryptic resolution. Use RNA and the whole-exon math below."
         )
+    pd['spliceai_competing_side'] = mode
+    pd['competing_isoform_summary_html'] = _competing_isoform_summary_html(pd)
     _apply_exon_skip_as_primary_truncation_for_competing(pd)
     return
 
@@ -6875,22 +7121,32 @@ def _spliceai_secondary_acceptor_parallel_exon_skip_math(
     except (TypeError, ValueError):
         ve = 0
     dp_al = _parse_spliceai_dp(parsed_data.get("spliceai_dp_al"))
-    # Upstream acceptor-loss (negative Δ) targets the AG before variant_exon → same skip as primary.
+    # Upstream acceptor-loss (negative Δ) lands on this exon's acceptor → same skip.
+    # A UTR donor with DS_AL Δ equal to the exon length (CELF2 E2, Δ−94) is this case.
     if dp_al is not None and dp_al < 0 and ve > 0:
         dpb = f"{dp_al:+d}"
+        label = f"DS_AL {float(al or 0):.2f} (Δ{dpb})"
         note = (
             f"<div style='color:#cbd5e1;border-left:3px solid #64748b;padding:6px 8px;margin-top:8px;'>"
-            f"<b>SpliceAI acceptor loss corroborates primary:</b> DS_AL={float(al or 0):.2f} at "
-            f"&Delta;{dpb} bp points <b>upstream</b> to the canonical acceptor before mRNA exon {ve} "
-            f"(5&prime; end of that exon / intron before it)&mdash;predicting the same <b>exon {ve} skip</b> "
-            f"as the primary donor-loss model, not a separate skip of exon {ve + 1}.</div>"
+            f"<b>SpliceAI acceptor loss corroborates primary:</b> also {label} "
+            f"points <b>upstream</b> to the canonical acceptor of mRNA exon {ve} "
+            f"— the same product, not a separate skip of exon {ve + 1}.</div>"
         )
         sfm = (parsed_data.get("splice_frame_math") or "").strip()
         parsed_data["splice_frame_math"] = (sfm + "<br><br>" + note) if sfm else note
         parsed_data["spliceai_al_corroborates_primary"] = True
+        parsed_data["spliceai_al_corroboration"] = label
+        parsed_data.pop("spliceai_secondary_exon_rank", None)
+        parsed_data.pop("spliceai_secondary_utr_exon", None)
         return
     if parsed_data.get("pre_atg_splice_donor") or parsed_data.get("utr_coding_skip_sop_suppressed"):
-        _utr_donor_secondary_exon_skip(parsed_data, ve, al)
+        # Next-exon UTR skip only when AL points downstream (positive Δbp)
+        # and that exon is still before the first coding exon.
+        if dp_al is not None and dp_al > 0:
+            _utr_donor_secondary_exon_skip(parsed_data, ve, al)
+        else:
+            parsed_data["spliceai_secondary_utr_dropped"] = True
+            parsed_data.pop("spliceai_secondary_exon_rank", None)
         return
     if not (coding_exons and enst_id and http_session):
         return
@@ -7040,6 +7296,170 @@ def _splice_viz_should_include(parsed_data):
     except (TypeError, ValueError):
         pass
     return False
+
+
+def _coding_exon_row_is_genomic(cx, parsed_data=None):
+    """False for RefSeq GFF rows whose start/end are transcript coordinates."""
+    if not isinstance(cx, dict):
+        return False
+    if str(cx.get('coord_system') or '') == 'mrna':
+        return False
+    try:
+        start = int(cx.get('start') or 0)
+        end = int(cx.get('end') or 0)
+    except (TypeError, ValueError):
+        return False
+    if start <= 0 or end <= 0:
+        return False
+    var = 0
+    if parsed_data:
+        try:
+            var = int(parsed_data.get('grch38_start') or 0)
+        except (TypeError, ValueError):
+            var = 0
+    if var > 0:
+        lo, hi = (start, end) if start <= end else (end, start)
+        # A junction variant sits a few bases outside the exon. Transcript
+        # coordinates (thousands) never sit next to a GRCh38 locus (millions).
+        if var < lo - 50000 or var > hi + 50000:
+            return False
+    return True
+
+
+def _enst_for_genomic_lookup(parsed_data, http_session):
+    """ENST to use for exon genomic coordinates. Maps an NM_ when that is all we stored."""
+    pd = parsed_data or {}
+    for key in ('ensembl_transcript_id', 'mane_transcript', 'transcript', 'refseq_transcript_id'):
+        clean = str(pd.get(key) or '').split('.')[0]
+        if clean.startswith('ENST'):
+            pd['ensembl_transcript_id'] = clean
+            return clean
+    nm = ''
+    for key in ('transcript', 'refseq_transcript_id', 'ensembl_transcript_id'):
+        clean = str(pd.get(key) or '').split('.')[0]
+        if clean.upper().startswith('NM_'):
+            nm = clean
+            break
+    if not nm or http_session is None:
+        return ''
+    try:
+        resp = http_session.get(
+            f"https://rest.ensembl.org/xrefs/symbol/homo_sapiens/{nm}",
+            timeout=20,
+        )
+        if getattr(resp, 'status_code', 0) != 200:
+            return ''
+        for item in resp.json() or []:
+            iid = str(item.get('id') or '')
+            if item.get('type') == 'transcript' and iid.startswith('ENST'):
+                pd['ensembl_transcript_id'] = iid
+                return iid
+    except Exception:
+        return ''
+    return ''
+
+
+def _install_ensembl_genomic_exons(parsed_data, http_session, enst_id):
+    """Replace transcript-coordinate coding exons with Ensembl genomic exons."""
+    clean = str(enst_id or '').split('.')[0]
+    if not clean.startswith('ENST') or http_session is None or not parsed_data:
+        return False
+    try:
+        resp = http_session.get(
+            f"https://rest.ensembl.org/lookup/id/{clean}?expand=1",
+            timeout=60,
+        )
+    except Exception as exc:
+        print(f"[splice] genomic exon lookup failed: {exc}")
+        return False
+    if getattr(resp, 'status_code', 0) != 200:
+        return False
+    exon_data = resp.json() or {}
+    exons = exon_data.get('Exon') or []
+    strand = exon_data.get('strand', 1)
+    trans = exon_data.get('Translation') or {}
+    cds_genomic_start = trans.get('start')
+    cds_genomic_end = trans.get('end')
+    if not (cds_genomic_start and cds_genomic_end and exons):
+        return False
+    parsed_data['transcript_strand'] = strand
+    chrom = exon_data.get('seq_region_name')
+    parsed_data['transcript_chrom'] = chrom
+    parsed_data['cds_genomic_start'] = cds_genomic_start
+    parsed_data['cds_genomic_end'] = cds_genomic_end
+    parsed_data['ensembl_transcript_id'] = clean
+    exons = sorted(exons, key=lambda x: x['start'] if strand == 1 else -x['start'])
+    coding_exons = []
+    cds_cursor = 0
+    for e_idx, e in enumerate(exons):
+        e_start, e_end = e['start'], e['end']
+        overlap_start = max(e_start, cds_genomic_start)
+        overlap_end = min(e_end, cds_genomic_end)
+        if overlap_start <= overlap_end:
+            coding_len = overlap_end - overlap_start + 1
+            start_cds = cds_cursor + 1
+            cds_cursor += coding_len
+            end_cds = cds_cursor
+            coding_exons.append({
+                'start_cds': start_cds,
+                'end_cds': end_cds,
+                'anatomical_rank': e_idx + 1,
+                'length_bp': coding_len,
+                'chr': chrom,
+                'start': e_start,
+                'end': e_end,
+                'coord_system': 'genomic',
+            })
+    if not coding_exons:
+        return False
+    parsed_data['coding_exons'] = coding_exons
+    parsed_data['coding_exons_source'] = 'ensembl'
+    _stash_transcript_mrna_exon_metadata(
+        parsed_data, exons, coding_exons,
+        cds_genomic_start=cds_genomic_start, cds_genomic_end=cds_genomic_end,
+    )
+    return True
+
+
+def _promote_genomic_exon_for_cryptic(http_session, parsed_data, cx, coding_exons, strand, chrom):
+    """
+    RefSeq GFF exons store transcript coordinates in start/end. Using those as
+    genomic positions fetches the wrong window and the acceptor-gain product
+    collapses to a label with no shift, frame, or PTC.
+    """
+    if _coding_exon_row_is_genomic(cx, parsed_data):
+        return cx, coding_exons, strand, chrom
+    enst = _enst_for_genomic_lookup(parsed_data, http_session)
+    if not _install_ensembl_genomic_exons(parsed_data, http_session, enst):
+        return cx, coding_exons, strand, chrom
+    rows = parsed_data.get('coding_exons') or []
+    replacement = None
+    try:
+        rank = int((cx or {}).get('anatomical_rank') or 0)
+    except (TypeError, ValueError):
+        rank = 0
+    if rank:
+        replacement = next((c for c in rows if int(c.get('anatomical_rank') or 0) == rank), None)
+    if replacement is None and rows:
+        anchor = (parsed_data or {}).get('splice_target_start_cds') or (parsed_data or {}).get('snpeff_cds_pos')
+        try:
+            anchor = int(anchor) if anchor is not None else 0
+        except (TypeError, ValueError):
+            anchor = 0
+        replacement = _select_splice_coding_exon(
+            (parsed_data or {}).get('consequence') or '',
+            anchor,
+            rows,
+            (parsed_data or {}).get('c_dot') or '',
+        )
+    if replacement and _coding_exon_row_is_genomic(replacement, parsed_data):
+        return (
+            replacement,
+            rows,
+            parsed_data.get('transcript_strand') if parsed_data.get('transcript_strand') is not None else strand,
+            parsed_data.get('transcript_chrom') or chrom,
+        )
+    return cx, coding_exons, strand, chrom
 
 
 def _ensure_coding_exons_for_splice_viz(parsed_data, session=None):
@@ -7272,6 +7692,26 @@ def _stash_transcript_mrna_exon_metadata(
     n_ex = len(exons)
     parsed_data['mrna_exon_total'] = n_ex
     parsed_data['nmd_exon_total'] = n_ex
+    mrna_rows = []
+    for i, exon in enumerate(exons):
+        try:
+            length = int(exon['end']) - int(exon['start']) + 1
+        except (TypeError, ValueError, KeyError):
+            length = 0
+        coding = False
+        if cds_genomic_start is not None and cds_genomic_end is not None:
+            try:
+                coding = max(int(exon['start']), int(cds_genomic_start)) <= min(
+                    int(exon['end']), int(cds_genomic_end)
+                )
+            except (TypeError, ValueError, KeyError):
+                coding = False
+        mrna_rows.append({
+            'rank': i + 1,
+            'len_bp': length,
+            'utr': not coding,
+        })
+    parsed_data['mrna_exons'] = mrna_rows
     if cds_genomic_start is not None and cds_genomic_end is not None:
         e0 = exons[0]
         _g1 = max(int(e0['start']), int(cds_genomic_start))
@@ -7990,23 +8430,49 @@ def _splice_viz_utr_exon_len_bp(parsed_data, coding_rows):
     return 80
 
 
-def _splice_viz_exons_full_mrna(parsed_data, coding_rows):
-    """
-    mRNA exon ranks for the reference strip — prepend 5′-UTR exon 1 when the first
-    mature exon is non-coding (INTS11: E1 UTR, E2 AUG) even if coding_exons uses VEP ranks.
-    """
-    exons = _splice_viz_exons_full_from_rows(coding_rows)
-    show_utr_exon1 = bool(
-        parsed_data.get('first_mrna_exon_is_non_coding')
+def _splice_viz_show_leading_utr(parsed_data, coding_rows):
+    return bool(
+        (parsed_data or {}).get('first_mrna_exon_is_non_coding')
+        or (parsed_data or {}).get('pre_atg_splice_donor')
+        or (parsed_data or {}).get('splice_utr_exon_skip')
         or _splice_viz_pre_atg_context(parsed_data, coding_rows)
     )
+
+
+def _splice_viz_utr_box(parsed_data, rank, fallback_bp):
+    """One non-coding mRNA exon box. Prefer the stashed Ensembl length."""
+    for row in parsed_data.get('mrna_exons') or []:
+        try:
+            if int(row.get('rank') or 0) != int(rank):
+                continue
+        except (TypeError, ValueError):
+            continue
+        try:
+            length = int(row.get('len_bp') or row.get('length_bp') or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length > 0:
+            return {'rank': int(rank), 'len_bp': length, 'w': 0.01, 'utr': True}
+    return {'rank': int(rank), 'len_bp': int(fallback_bp or 80), 'w': 0.01, 'utr': True}
+
+
+def _splice_viz_exons_full_mrna(parsed_data, coding_rows):
+    """
+    mRNA exon ranks for the reference strip — include 5′ UTR exons before the
+    first coding exon (CELF2: E1–E3 UTR, Met on E4) even when coding_exons
+    starts at that coding rank.
+    """
+    exons = _splice_viz_exons_full_from_rows(coding_rows)
+    show_utr_exon1 = _splice_viz_show_leading_utr(parsed_data, coding_rows)
     if not exons or not show_utr_exon1:
         return exons
     ranks = sorted(int(e['rank']) for e in exons)
     utr_bp = _splice_viz_utr_exon_len_bp(parsed_data, coding_rows)
     if ranks and ranks[0] >= 2:
-        if 1 not in ranks:
-            exons = [{'rank': 1, 'len_bp': utr_bp, 'w': 0.01}] + list(exons)
+        present = set(ranks)
+        missing = [r for r in range(1, ranks[0]) if r not in present]
+        if missing:
+            exons = [_splice_viz_utr_box(parsed_data, r, utr_bp) for r in missing] + list(exons)
     elif ranks and ranks[0] == 1:
         exons = [{'rank': 1, 'len_bp': utr_bp, 'w': 0.01}] + [
             {'rank': int(e['rank']) + 1, 'len_bp': int(e['len_bp']), 'w': e['w']}
@@ -8025,10 +8491,7 @@ def _splice_viz_display_rank_offset(parsed_data, coding_rows):
     already mRNA numbers (first coding exon ≥ 2) or no UTR box is shown.
     """
     exons = _splice_viz_exons_full_from_rows(coding_rows)
-    show_utr = bool(
-        (parsed_data or {}).get('first_mrna_exon_is_non_coding')
-        or _splice_viz_pre_atg_context(parsed_data, coding_rows)
-    )
+    show_utr = _splice_viz_show_leading_utr(parsed_data, coding_rows)
     if not exons or not show_utr:
         return 0
     ranks = [int(e['rank']) for e in exons if int(e.get('rank') or 0) >= 1]
@@ -12616,6 +13079,10 @@ def _build_splice_viz_payload(parsed_data):
             except (TypeError, ValueError):
                 pass
 
+    if parsed_data.get("spliceai_al_corroborates_primary"):
+        # Same-exon acceptor loss is a caption on the primary skip, not a second hatch.
+        sec_rank = None
+        viz_mech = None
     neigh = 2
     focus_primary = _splice_viz_focus_window(exons_full, tr, neigh)
     focus_junction = focus_primary
@@ -12903,6 +13370,14 @@ def _build_splice_viz_payload(parsed_data):
             ptc_markers['junction'],
         )
 
+    utr_donor_viz = bool(
+        parsed_data.get('pre_atg_splice_donor')
+        or parsed_data.get('splice_utr_exon_skip')
+    )
+    if utr_donor_viz and not di_products:
+        # The UTR-exon skip is the map. Logic text alone hid the donor.
+        suppress_skip_strip = False
+
     return {
         'eligible': True,
         'reference_only': False,
@@ -12934,7 +13409,11 @@ def _build_splice_viz_payload(parsed_data):
         'is_acceptor': viz_acc,
         'is_donor': viz_don,
         'suppress_whole_exon_skip_row': suppress_skip_strip,
-        'first_mrna_utr': bool(parsed_data.get('first_mrna_exon_is_non_coding')),
+        'first_mrna_utr': bool(
+            parsed_data.get('first_mrna_exon_is_non_coding') or utr_donor_viz
+        ),
+        'utr_exon_skip': utr_donor_viz,
+        'al_corroboration': parsed_data.get('spliceai_al_corroboration') or '',
         'secondary_target_rank': sec_rank,
         'secondary_mechanism': viz_mech,
         'has_secondary_skip': bool(sec_rank),
@@ -14206,6 +14685,45 @@ def _deep_intronic_in_silico_support_html(parsed_data):
     return True, frag
 
 
+def _vep_hgvs_record(parsed_data, http_session, c_dot, timeout=20):
+    """First successful VEP HGVS record. Versioned accession, then versionless, then ENST.
+
+    Does not query ``GENE:c.`` when the variant names NM_/NR_/ENST.
+    """
+    if http_session is None or not (c_dot or '').strip():
+        return None
+    tx = (
+        parsed_data.get('target_transcript_raw')
+        or parsed_data.get('refseq_transcript_id')
+        or parsed_data.get('transcript')
+        or parsed_data.get('mane_transcript')
+        or ''
+    )
+    gene = parsed_data.get('gene_symbol') or parsed_data.get('gene') or ''
+    queries = vep_hgvs_attempt_list(
+        tx,
+        c_dot,
+        '' if _is_transcript_accession(tx) else gene,
+        parsed_data.get('ensembl_transcript_id') or '',
+    )
+    import urllib.parse as _urlparse
+    for query in queries:
+        url = (
+            'https://rest.ensembl.org/vep/human/hgvs/'
+            f'{_urlparse.quote(query, safe="")}?content-type=application/json&vcf_string=1'
+        )
+        try:
+            resp = http_session.get(url, timeout=timeout)
+        except Exception:
+            continue
+        if getattr(resp, 'status_code', 0) != 200:
+            continue
+        payload = resp.json() or []
+        if payload:
+            return payload[0]
+    return None
+
+
 def _ensure_splice_ref_alt(parsed_data, http_session, c_dot):
     """Recover ref/alt for intron sequence modeling (SNV or duplication)."""
     ref = str(parsed_data.get('ref') or '').upper()
@@ -14219,23 +14737,8 @@ def _ensure_splice_ref_alt(parsed_data, http_session, c_dot):
     if alt and len(alt) > 1 and ref in ('-', '.', ''):
         return '-', alt
     try:
-        import urllib.parse as _urlparse
-        _tx = (
-            parsed_data.get('refseq_transcript_id')
-            or parsed_data.get('transcript')
-            or parsed_data.get('mane_transcript')
-            or parsed_data.get('ensembl_transcript_id')
-        )
-        _gene = parsed_data.get('gene_symbol') or parsed_data.get('gene') or ''
-        _hgvs = f"{_tx}:{c_dot}" if _tx else (f"{_gene}:{c_dot}" if _gene else None)
-        if _hgvs:
-            _vep_url = (
-                f"https://rest.ensembl.org/vep/human/hgvs/"
-                f"{_urlparse.quote(_hgvs, safe='')}?content-type=application/json"
-            )
-            _vresp = http_session.get(_vep_url, timeout=20)
-            if _vresp.status_code == 200 and _vresp.json():
-                _v0 = _vresp.json()[0]
+        _v0 = _vep_hgvs_record(parsed_data, http_session, c_dot)
+        if _v0:
                 _ale = str(_v0.get('allele_string', '') or '')
                 if '/' in _ale:
                     _ra, _aa = _ale.split('/')[:2]
@@ -16909,6 +17412,11 @@ def _build_splice_products_panel_html(parsed_data):
             parts.append(f"<b>Mechanism:</b> {mech}")
         parts.extend(_deep_intronic_full_product_html_blocks(parsed_data))
     else:
+        summary = (parsed_data.get('competing_isoform_summary_html') or '').strip()
+        if not summary and parsed_data.get('spliceai_competing_splice_isoforms'):
+            summary = _competing_isoform_summary_html(parsed_data)
+        if summary:
+            parts.append(summary)
         sfm = (parsed_data.get('splice_frame_math') or '').strip()
         if sfm:
             parts.append(sfm)

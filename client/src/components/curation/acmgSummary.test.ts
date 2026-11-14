@@ -8,6 +8,9 @@ function doc(patch: {
   exonTotal?: number;
   gnomadAf?: number | null;
   dsDl?: number | null;
+  dsDg?: number | null;
+  revel?: number | null;
+  cadd?: number | null;
   parsed?: Record<string, unknown>;
 }): CurationDocument {
   return {
@@ -19,9 +22,9 @@ function doc(patch: {
     },
     scores: {
       gnomadAf: patch.gnomadAf ?? 0,
-      caddPhred: 22.7,
-      revelScore: 0,
-      spliceAi: { dsAg: 0.01, dsAl: 0.01, dsDg: 0.94, dsDl: patch.dsDl ?? 1, dpAg: null, dpAl: null, dpDg: null, dpDl: null, fetched: true, source: "broad" },
+      caddPhred: patch.cadd ?? 22.7,
+      revelScore: patch.revel ?? 0,
+      spliceAi: { dsAg: 0.01, dsAl: 0.01, dsDg: patch.dsDg ?? 0.94, dsDl: patch.dsDl ?? 1, dpAg: null, dpAl: null, dpDg: null, dpDl: null, fetched: true, source: "broad" },
       pangolin: { dsSg: null, dsSl: null, dpSg: null, dpSl: null, fetched: false },
     },
     engine: { parsedData: patch.parsed ?? {} },
@@ -104,6 +107,82 @@ describe("criterion evidence sentences", () => {
     expect(sentence).toBe(
       "NMD is not predicted and 8.5% of the protein is removed, which is under 10%. PVS1 uses 2 downstream pathogenic or likely pathogenic variants (1 ClinVar, 1 HGMD)."
     );
+  });
+
+  it("cites upstream P/LP before the next methionine for a 5′ re-initiation under 10%", () => {
+    const sentence = criterionEvidence(
+      doc({
+        consequence: "nonsense",
+        parsed: {
+          consequence: "nonsense",
+          met_reinitiation: true,
+          nmd_escape: true,
+          nmd_escape_truncation_fraction: 0.015,
+          next_methionine_position: 44,
+          clingen_haplo_score: "3",
+          upstream_pathogenic_hits: [
+            { label: "c.70C>T (Pathogenic)", source: "clinvar" },
+            { label: "c.74_75del (Pathogenic)", source: "clinvar" },
+            { label: "c.74_75delAA (HGMD DM)", source: "hgmd" },
+            { label: "c.15A>G (HGMD DM?)", source: "hgmd" },
+            { label: "c.853_859del (Pathogenic)", source: "clinvar", position: 2 },
+          ],
+        },
+      }),
+      "PVS1",
+      "Start-loss truncates <10%, but bypasses upstream P/LP evidence"
+    );
+    expect(sentence).toBe(
+      "NMD is not predicted and 1.5% of the protein is removed, which is under 10%. Before the next methionine there are 4 catalogue variants (2 ClinVar, 2 HGMD). PVS1 uses the 3 pathogenic or likely pathogenic variants (2 ClinVar, 1 HGMD); 1 HGMD row is DM?."
+    );
+  });
+
+  it("does not treat a 1.5% re-initiation as PVS1 when nothing upstream qualifies", () => {
+    const sentence = criterionEvidence(
+      doc({
+        consequence: "nonsense",
+        parsed: {
+          consequence: "nonsense",
+          met_reinitiation: true,
+          nmd_escape: true,
+          nmd_escape_truncation_fraction: 0.015,
+          next_methionine_position: 44,
+          clingen_haplo_score: "3",
+          upstream_pathogenic_hits: [{ label: "c.853_859del (Pathogenic)", source: "clinvar", position: 2 }],
+        },
+      }),
+      "PVS1",
+      "Start-loss truncates <10%, but bypasses upstream P/LP evidence"
+    );
+    expect(sentence).toBe("Start-loss truncates <10%, but bypasses upstream P/LP evidence");
+  });
+
+  it("leaves a sub-threshold REVEL out of PP3 evidence", () => {
+    const sentence = criterionEvidence(
+      doc({
+        consequence: "missense_variant",
+        dsDg: 0,
+        dsDl: 0.01,
+        revel: 0.383,
+        cadd: 27.6,
+        parsed: { metadome_intolerant: true },
+      }),
+      "PP3",
+      "Multiple lines of computational evidence support a deleterious effect"
+    );
+    expect(sentence).toBe(
+      "CADD is 27.6, which supports a deleterious effect, and MetaDome indicates an intolerant residue."
+    );
+    expect(sentence).not.toContain("REVEL");
+  });
+
+  it("cites REVEL for PP3 only at the deleterious cutoff", () => {
+    const sentence = criterionEvidence(
+      doc({ consequence: "missense_variant", dsDg: 0, dsDl: 0.01, revel: 0.7, cadd: 10 }),
+      "PP3",
+      "REVEL supports a deleterious effect"
+    );
+    expect(sentence).toBe("REVEL is 0.700, which supports a deleterious effect.");
   });
 
   it("cites the gnomAD frequency for PM2", () => {

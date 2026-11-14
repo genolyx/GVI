@@ -139,3 +139,26 @@ def test_missing_coordinates_do_not_count_as_absent(monkeypatch):
     assert "gnomad_af" not in parsed
     assert parsed["gnomad_af_source"] == "local_unmapped"
     assert parsed.get("gnomad_checked") is not True
+
+
+def test_deletion_lookup_uses_vep_vcf_allele(monkeypatch):
+    """c.1142del is A/- at the HGVS base and GT>G in the gnomAD VCF."""
+    monkeypatch.setenv("VC_GNOMAD_DIR", "/data/reference/annotation/gnomad")
+    seen = {}
+
+    def lookup(chrom, pos, ref, alt):
+        seen.update(chrom=chrom, pos=pos, ref=ref, alt=alt)
+        return {"queried": True, "exomes": None, "genomes": None}
+
+    parsed = {
+        "grch38_chrom": "chrX",
+        "grch38_start": 101357544,
+        "ref": "A",
+        "alt": "-",
+        "vep_vcf_string": "X-101357543-GT-G",
+    }
+    assert apply_local_gnomad(parsed, lookup=lookup) is True
+    assert seen == {"chrom": "chrX", "pos": 101357543, "ref": "GT", "alt": "G"}
+    assert parsed["gnomad_af"] == 0
+    assert parsed["gnomad_af_source"] == "absent"
+    assert parsed["gnomad_checked"] is True

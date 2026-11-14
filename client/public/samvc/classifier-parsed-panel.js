@@ -198,43 +198,65 @@
     return 'p.' + ref3 + aaPos + proteins[0];
   }
 
-  function alleleBit(cdot, protein, sig, id) {
+  function shownC(row) {
+    return String((row && (row.display_hgvs_c || row.hgvs_c)) || '').trim();
+  }
+
+  function shownP(row) {
+    return String((row && (row.display_hgvs_p || row.hgvs_p || row.amino)) || '').trim();
+  }
+
+  function alleleDedupeKey(row) {
+    const vid = String((row && row.vid) || '').trim();
+    if (vid && vid !== '?') return 'vid:' + vid;
+    const raw = String((row && (row.c_dot_norm || row.display_hgvs_c || row.hgvs_c)) || '');
+    const cdot = (raw.match(/[cnr]\.[^\s/;)]+/i) || [])[0] || '';
+    if (cdot) return 'c:' + cdot.toLowerCase();
+    return '';
+  }
+
+  function alleleBit(cdot, protein, sig, id, alias) {
     let hgvs = cdot ? esc(cdot) : '';
     if (protein && protein !== cdot) hgvs += (hgvs ? ' / ' : '') + esc(protein);
     let bit = hgvs;
     if (sig) bit += (bit ? ': ' : '') + esc(sig);
     if (id) bit += (bit ? ' ' : '') + '(ClinVar ' + clinvarAnchor(id) + ')';
+    if (alias) bit += (bit ? ' ' : '') + esc(alias);
     return bit.trim();
   }
 
-  function bitsFromRows(rows, pd, deriveProtein) {
-    const seen = {};
+  function bitsFromRows(rows, pd, deriveProtein, seen) {
+    seen = seen || {};
     const bits = [];
     (rows || []).forEach((row) => {
       if (!row || typeof row !== 'object') return;
-      const id = String(row.vid || '').trim();
-      if (id && seen[id]) return;
-      if (id) seen[id] = true;
-      const raw = String(row.hgvs_c || '').trim();
+      const key = alleleDedupeKey(row);
+      if (key && seen[key]) return;
+      if (key) seen[key] = true;
+      const raw = shownC(row);
       const cdot = (raw.match(/c\.[^\s/]+/) || [])[0] || raw;
-      let protein = String(row.hgvs_p || '').trim();
+      let protein = shownP(row);
       if (!protein && deriveProtein) {
         protein = proteinForOtherBase(pd && (pd.hgvs_c || pd.c_dot), pd && pd.hgvs_p, cdot);
       }
       const sig = String(row.significance || '').trim();
-      if (!cdot && !protein && !id) return;
-      bits.push(alleleBit(cdot, protein, sig, id));
+      if (!cdot && !protein && !key) return;
+      bits.push(alleleBit(cdot, protein, sig, String(row.vid || '').trim(), String(row.alias || '').trim()));
     });
     return bits;
   }
 
-  function hgmdBits(rows) {
+  function hgmdBits(rows, seen) {
+    seen = seen || {};
     const bits = [];
     (rows || []).forEach((row) => {
       if (!row || typeof row !== 'object') return;
-      const raw = String(row.hgvs_c || '').trim();
+      const key = alleleDedupeKey(row);
+      if (key && seen[key]) return;
+      if (key) seen[key] = true;
+      const raw = shownC(row);
       const cdot = (raw.match(/c\.[^\s/]+/) || [])[0] || raw;
-      const protein = String(row.amino || '').trim();
+      const protein = shownP(row);
       const tag = String(row.tag || 'HGMD').trim() || 'HGMD';
       let hgvs = cdot ? esc(cdot) : '';
       if (protein && protein !== cdot) hgvs += (hgvs ? ' / ' : '') + esc(protein);
@@ -291,7 +313,7 @@
         )));
         return;
       }
-      const labeled = line.match(/^(Same nucleotide|Same amino acid(?: change)?|Nearby residue[^:]*):\s*(.*)$/i);
+      const labeled = line.match(/^(Same nucleotide|Same amino acid(?: change| position)?|Nearby residue[^:]*):\s*(.*)$/i);
       if (!labeled) {
         if (line.length < 180 && !/\[VID:|ClinVar\s+\d+/.test(line)) kept.push(line);
         return;
@@ -306,10 +328,11 @@
           .concat((pd && pd.splice_junction_vus_alleles) || []), pd, true)
           .concat(hgmdBits(pd && pd.hgmd_nucleotide_alternates));
       } else if (/same amino acid/i.test(name)) {
+        const aaSeen = {};
         bits = bitsFromRows([]
           .concat((pd && pd.same_protein_position_alleles) || [])
-          .concat((pd && pd.pm5_local_alleles) || []), pd, false)
-          .concat(hgmdBits(pd && pd.hgmd_amino_acid_alternates));
+          .concat((pd && pd.pm5_local_alleles) || []), pd, false, aaSeen)
+          .concat(hgmdBits(pd && pd.hgmd_amino_acid_alternates, aaSeen));
       } else if (/nearby residue/i.test(name)) {
         bits = bitsFromRows((pd && pd.regional_hotspot) || [], pd, false);
       }
@@ -342,8 +365,23 @@
     return hasEntry ? '' : 'This variant is not in ClinVar.';
   }
 
+  function isoformSummaryHtml(pd) {
+    if (typeof CopyPasteBuilder !== 'undefined' && CopyPasteBuilder.competingIsoformSummaryHtml) {
+      return CopyPasteBuilder.competingIsoformSummaryHtml(pd) || '';
+    }
+    return '';
+  }
+
   function summarizeSpliceBody(body) {
     const text = evidenceText(body);
+    const isoAt = text.search(/Isoform summary/i);
+    if (isoAt >= 0) {
+      const tail = text.slice(isoAt);
+      const stop = tail.search(/\n\s*Product\s+1\s*\(|\n\s*Whole-exon-skip baseline|\n\s*SpliceAI signal:/i);
+      const block = stop > 0 ? tail.slice(0, stop) : tail;
+      const bullets = block.match(/Product\s+[12]:[^\n]+/g);
+      if (bullets && bullets.length) return bullets.map((line) => line.trim()).join('<br>');
+    }
     const starts = [];
     const re = /Product\s+(\d+)\b[^\n]{0,140}/gi;
     let match;
@@ -362,8 +400,13 @@
       const frame = (chunk.match(/Frame:\s*([^\n.]+)/i) || [])[1];
       const nmd = (chunk.match(/\bNMD:\s*([^\n.]+)/i) || [])[1];
       const protein = (chunk.match(/(\d+(?:\.\d+)?%\s*C-terminal lost)/i) || [])[1];
+      const geometry = (chunk.match(/Geometry:\s*([^\n]+)/i) || [])[1];
       let sentence = 'Product ' + start.n + ': ' + name.replace(/[.:]\s*$/, '');
       if (frame) sentence += '; ' + frame.trim();
+      else if (geometry) {
+        const geo = geometry.trim().replace(/\.\s*$/, '');
+        sentence += '; ' + (geo.length > 180 ? geo.slice(0, 170).trim() + '…' : geo);
+      }
       if (protein) sentence += '; ' + protein.trim();
       else if (nmd) sentence += '; NMD ' + nmd.trim();
       return sentence.replace(/\s+/g, ' ').replace(/\.\s*$/, '');
@@ -371,14 +414,108 @@
     return lines.join('<br>');
   }
 
+  function codingStartFromLabel(label) {
+    const match = String(label || '').match(/c\.(-?\d+)/i);
+    if (!match) return null;
+    const value = Number(match[1]);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  /** Same count as the PVS1 sentence: c. before the next Met, with DM? called out. */
+  function reinitUpstreamSentence(pd) {
+    if (!pd || pd.nmd_escape !== true) return '';
+    if (pd.met_reinitiation !== true && String(pd.consequence || '') !== 'start_lost') return '';
+    const lost = Number(pd.nmd_escape_truncation_fraction);
+    const nextMet = Number(pd.next_methionine_position);
+    if (!Number.isFinite(lost) || lost <= 0 || lost > 0.1 || !Number.isFinite(nextMet) || nextMet <= 1) return '';
+    const limit = (nextMet - 1) * 3 + 1;
+    const hits = Array.isArray(pd.upstream_pathogenic_hits) ? pd.upstream_pathogenic_hits : [];
+    let clinvar = 0;
+    let hgmdDm = 0;
+    let hgmdQuestionable = 0;
+    hits.forEach((hit) => {
+      if (!hit || typeof hit !== 'object') return;
+      const start = codingStartFromLabel(hit.label || hit.hgvs_c || '');
+      if (start == null || start < 1 || start >= limit) return;
+      const source = String(hit.source || 'clinvar').toLowerCase();
+      if (source === 'hgmd') {
+        if (/DM\?/i.test(String(hit.label || ''))) hgmdQuestionable += 1;
+        else hgmdDm += 1;
+      } else clinvar += 1;
+    });
+    const plp = clinvar + hgmdDm;
+    const hgmd = hgmdDm + hgmdQuestionable;
+    const all = plp + hgmdQuestionable;
+    if (!all) return '';
+    const head = 'NMD is not predicted and ' + (lost * 100).toFixed(1) + '% of the protein is removed, which is under 10%. ';
+    if (!hgmdQuestionable) {
+      const parts = [clinvar ? clinvar + ' ClinVar' : null, hgmdDm ? hgmdDm + ' HGMD' : null].filter(Boolean);
+      const split = parts.length ? ' (' + parts.join(', ') + ')' : '';
+      return head + 'PVS1 uses ' + plp + ' upstream pathogenic or likely pathogenic variant' + (plp === 1 ? '' : 's') + ' before the next methionine' + split + '.';
+    }
+    const plpParts = [clinvar ? clinvar + ' ClinVar' : null, hgmdDm ? hgmdDm + ' HGMD' : null].filter(Boolean);
+    const plpSplit = plpParts.length ? ' (' + plpParts.join(', ') + ')' : '';
+    return head
+      + 'Before the next methionine there are ' + all + ' catalogue variants (' + clinvar + ' ClinVar, ' + hgmd + ' HGMD). '
+      + 'PVS1 uses the ' + plp + ' pathogenic or likely pathogenic variant' + (plp === 1 ? '' : 's') + plpSplit
+      + '; ' + hgmdQuestionable + ' HGMD row' + (hgmdQuestionable === 1 ? ' is' : 's are') + ' DM?.';
+  }
+
+  function catalogueCount(text) {
+    const matched = String(text || '').match(/Matched variants?\s*\((\d+)\)/i);
+    if (matched) return matched[1];
+    const n = countClinVarMentions(text);
+    return n ? String(n) : '';
+  }
+
   function summarizeClinicalBody(body) {
     const text = evidenceText(body);
+    const scrambled = text.match(/scrambled C-terminus\s*\(aa\s*(\d+)\s*[–\-]\s*(\d+)/i);
+    if (scrambled) {
+      const lo = scrambled[1];
+      const hi = scrambled[2];
+      const cut = text.search(/\b(?:No ClinVar\/HGMD P\/LP after the new stop|ClinVar:\s*P\/LP variant\(s\) downstream|downstream of the novel PTC|P\/LP variants downstream)\b/i);
+      const head = cut >= 0 ? text.slice(0, cut) : text;
+      const tail = cut >= 0 ? text.slice(cut) : '';
+      const n = catalogueCount(head) || '0';
+      let line = n + ' ClinVar P/LP in the scrambled C-terminus (aa ' + lo + '–' + hi + ')';
+      if (/No ClinVar\/HGMD P\/LP after the new stop/i.test(tail)) {
+        line += '. No ClinVar/HGMD P/LP after the new stop';
+      } else if (tail) {
+        const dn = catalogueCount(tail);
+        const after = tail.match(/(?:novel PTC \(aa|novel stop|after aa)\s*(\d+)/i);
+        if (dn) {
+          line += '. ' + dn + ' ClinVar P/LP after the new stop' + (after ? ' (after aa ' + after[1] + ')' : '');
+        }
+      }
+      return line;
+    }
+    if (/deleted region/i.test(text)) {
+      const where = text.match(/deleted region\s*\(([^)]+)\)/i);
+      const badges = (text.match(/\[mechanism match\]|\[weak \/ different mechanism\]|\[overlap only\]/gi) || []).length;
+      const n = badges || catalogueCount(text);
+      const lead = n ? (n + ' P/LP inside the deleted region') : 'P/LP search inside the deleted region';
+      return lead + (where ? ' (' + where[1].trim() + ')' : '');
+    }
     const matched = text.match(/Matched variants?\s*\((\d+)\)/i);
-    const region = text.match(/inside the ([^(\n<]{0,40}?)(?:\s*\(([^)]+)\))?(?:\s+Matched|\s*:|$)/i);
     if (matched) {
-      const where = region ? region[1].trim() : 'skipped exon';
-      const span = region && region[2] ? ' (' + region[2].trim() + ')' : '';
-      return matched[1] + ' ClinVar P/LP variants inside the ' + where + span;
+      const n = matched[1];
+      const insides = [...text.matchAll(/inside the ([^(\n<]{1,40})(?:\s*\(([^)]+)\))?/gi)];
+      const inside = insides.find((hit) => hit[2] && !/local clinvar/i.test(hit[2])) || insides[0];
+      if (inside) {
+        const where = inside[1].trim();
+        const detail = inside[2] && !/local clinvar/i.test(inside[2]) ? ' (' + inside[2].trim() + ')' : '';
+        return n + ' ClinVar P/LP variants inside the ' + where + detail;
+      }
+      if (/upstream of (?:the )?next Met|upstream of re-init(?:iation)? boundary/i.test(text)) {
+        const met = text.match(/protein position\s*(?:&lt;|<)\s*(\d+)/i);
+        return n + ' ClinVar P/LP variants upstream of the next Met' + (met ? ' (before aa ' + met[1] + ')' : '');
+      }
+      const downstream = text.match(/downstream of [^.\n<]{0,80}/i);
+      if (downstream) {
+        return n + ' ClinVar P/LP variants ' + downstream[0].replace(/\s+/g, ' ').trim();
+      }
+      return n + ' ClinVar P/LP variants in this region';
     }
     if (/\[VID:|ClinVar\s+\d+/.test(text) && text.length > 280) {
       const n = countClinVarMentions(text);
@@ -472,6 +609,7 @@
     const cdot = String((pd && (pd.hgvs_c || pd.c_dot)) || '').trim();
     const fromLead = leadPlain.match(/^(\S+\s+c\.\S+?)(?:\s|→|$)/);
     const variantName = (gene && cdot) ? (gene + ' ' + cdot) : (fromLead ? fromLead[1] : '');
+    const reinitLine = reinitUpstreamSentence(pd);
     const blocks = merged.map((item) => {
       let label = item.label;
       let body = item.body;
@@ -492,9 +630,20 @@
       }
       if (label === 'Splice products' || label === 'Computational splicing (SpliceAI)') {
         label = 'Splice';
+        const iso = isoformSummaryHtml(pd);
+        if (iso && !/Isoform summary/i.test(body)) body = iso + '<br><br>' + body;
         body = summarizeSpliceBody(body);
       }
-      if (label === 'Clinical context') body = summarizeClinicalBody(body);
+      if (label === 'Truncation & NMD' && reinitLine) {
+        const lead = (evidenceText(body).match(/5[′'] re-initiation:[^\n]+/i) || [])[0];
+        body = (lead ? lead.trim().replace(/\.\s*$/, '') + '<br>' : '') + reinitLine;
+      }
+      if (label === 'Clinical context') {
+        if (reinitLine) return '';
+        const lost = Number(pd && pd.nmd_escape_truncation_fraction);
+        if (Number.isFinite(lost) && lost > 0.10) return '';
+        body = summarizeClinicalBody(body);
+      }
       if (label === 'UniProt') {
         body = evidenceText(body).replace(/\s+/g, ' ');
         if (body.length > 220) body = body.slice(0, 200).trim() + '…';
@@ -885,13 +1034,18 @@ const csq = res.parsed_data.original_consequence || res.parsed_data.consequence 
 if (res.parsed_data.cryptic_natural_stop_preserved) {
     nmdPill = `<span class="data-pill" title="No premature termination codon — the cryptic splice is in-frame and the native stop codon is preserved (just shifted by N/3 codons). NMD requires a PTC, so it is not applicable here." style="border-color: rgba(125, 211, 252, 0.5); color: #bae6fd; background: rgba(56, 189, 248, 0.08);">NMD: <strong style="color:#bae6fd;">N/A (no PTC)</strong></span>`;
 } else if (csq.includes('nonsense') || csq.includes('frameshift') || csq.includes('stop_lost') || String(res.parsed_data.consequence || '').includes('stop_lost') || res.parsed_data.stop_lost_extension || res.parsed_data.is_splice_frameshift || res.parsed_data.splice_is_in_frame === false || csq === 'start_lost') {
-    const escapes = res.parsed_data.nmd_escape ? "Yes" : "No";
+    const nmdPredicted = !res.parsed_data.nmd_escape;
     const nmdTip = esc(res.parsed_data.nmd_decision_basis || (
-        res.parsed_data.nmd_escape
-            ? 'Transcript escapes NMD (last-exon or penultimate junction rule). Truncation % is shown separately.'
-            : 'Transcript predicted to undergo NMD-mediated decay.'
+        nmdPredicted
+            ? 'Transcript predicted to undergo NMD-mediated decay.'
+            : 'Transcript escapes NMD (last-exon or penultimate junction rule). Truncation % is shown separately.'
     ));
-    nmdPill = `<span class="data-pill" title="${nmdTip}">NMD Escape: <strong style="color: ${res.parsed_data.nmd_escape ? '#fca5a5' : '#7dd3fc'};">${escapes}</strong></span>`;
+    const nmdStyle = nmdPredicted
+        ? 'border-color: #fca5a5; color: #fca5a5; background: rgba(239, 68, 68, 0.1);'
+        : 'border-color: #fcd34d; color: #fde68a; background: rgba(251, 191, 36, 0.10);';
+    const nmdStrong = nmdPredicted ? '#fca5a5' : '#fde68a';
+    const nmdLabel = nmdPredicted ? 'Predicted' : 'Escaped';
+    nmdPill = `<span class="data-pill" title="${nmdTip}" style="${nmdStyle}">NMD: <strong style="color: ${nmdStrong};">${nmdLabel}</strong></span>`;
 }
 
 let inframePreservedPill = '';
@@ -1131,6 +1285,10 @@ if (!_metAlreadyInTrunc && Number.isFinite(_pLenForMet) && _pLenForMet > 0 && Nu
     }
 }
 
+if (res.parsed_data.junction_terminus_note && truncPill.indexOf('into 3') < 0 && truncPill.indexOf('early ORF PTC') < 0) {
+    truncPill += `<span class="data-pill" title="${esc(res.parsed_data.junction_terminus_note)}" style="border-color:#fcd34d;color:#fde68a;background:rgba(251,191,36,0.10);">${esc(res.parsed_data.junction_terminus_note)}</span>`;
+}
+
 let spliceaiPill = '';
 if (res.parsed_data.spliceai_ds_ag !== undefined && res.parsed_data.spliceai_ds_dg !== undefined) {
     let ag = res.parsed_data.spliceai_ds_ag.toFixed(2);
@@ -1182,12 +1340,16 @@ if (res.parsed_data.pangolin_ds_sg !== undefined && res.parsed_data.pangolin_ds_
 let autoPill = '';
 let domainPill = '';
 let skippedExonPill = '';
+let deletedRegionPill = '';
+let upstreamListHtml = '';
 
 // Independent badge for the In-Frame Skipped-Exon ClinVar P/LP scan.
 // Fires whenever the backend actually ran the GLOBAL_VCF.fetch lookup
 // over the deleted-exon coordinates, so a "Not Found" result is
 // affirmed instead of silently absent.
-if (res.parsed_data.has_pathogenic_in_deleted_exon) {
+if (res.parsed_data.junction_partial_exon_primary) {
+    skippedExonPill = '';
+} else if (res.parsed_data.has_pathogenic_in_deleted_exon) {
     const skN = res.parsed_data.skipped_exon_pathogenic_clinvar_count || res.parsed_data.skipped_exon_pathogenic_hit_count || 1;
     const skLink = res.parsed_data.skipped_exon_pathogenic_clinvar_list_link || res.parsed_data.deleted_exon_pathogenic_link;
     const skLbl = skN > 1 ? `Skipped exon P/LP: ${skN} matched` : `Skipped exon P/LP: matched`;
@@ -1206,6 +1368,50 @@ if (res.parsed_data.has_pathogenic_in_deleted_exon) {
     || (res.parsed_data.splice_is_in_frame != null && res.parsed_data.splice_fraction_lost != null)
 ) {
     skippedExonPill = `<span class="data-pill" style="border-color:#fbbf24;color:#fcd34d;">Skipped Exon P/LP Search: <strong>Not run</strong></span>`;
+}
+
+if (res.parsed_data.junction_partial_exon_primary) {
+    const jSpanHits = res.parsed_data.junction_span_plp_hits || [];
+    const jSearch = String(res.parsed_data.junction_deleted_search_link || '').trim();
+    const jLo = res.parsed_data.junction_exonic_c_lo;
+    const jHi = res.parsed_data.junction_exonic_c_hi;
+    const jIntron = res.parsed_data.junction_intronic_nt;
+    const jWhere = (jLo && jHi)
+        ? ('c.' + jLo + '–' + jHi + (jIntron ? ' plus ' + jIntron + ' intronic nt' : ''))
+        : 'the deleted span';
+    const jSearchA = jSearch
+        ? ` <a href="${esc(jSearch)}" target="_blank" style="color:#5eead4; text-decoration:underline;">Matched variants</a>`
+        : '';
+    if (jSpanHits.length) {
+        const jHgmdN = jSpanHits.filter((hit) => String(hit.source || '').toLowerCase() === 'hgmd').length;
+        const jClinvarN = jSpanHits.length - jHgmdN;
+        const jSplit = ` (${jClinvarN} ClinVar, ${jHgmdN} HGMD)`;
+        const jLines = jSpanHits.map((hit) => `<div>${downstreamHitLine(hit)}</div>`).join('');
+        deletedRegionPill = `<div class="eval-allele-wide"><div class="data-pill" style="border-color:#fca5a5; background: rgba(239, 68, 68, 0.1); color:#fca5a5; display:block !important; width:100%; max-width:100%; white-space:normal; height:auto; overflow:visible;">Deleted-region P/LP: <strong>${jSpanHits.length} inside ${esc(jWhere)}</strong>${jSplit}${jSearchA}<div style="display:block; font-size:12px; font-weight:normal; margin-top:4px; line-height:1.6;">${jLines}</div></div></div>`;
+    } else if (res.parsed_data.junction_deleted_plp_checked) {
+        deletedRegionPill = `<span class="data-pill" style="border-color:#5eead4; color:#5eead4;">Deleted-region P/LP Search (${esc(jWhere)}): <strong>Not Found</strong>${jSearchA}</span>`;
+    } else if (res.parsed_data.junction_deleted_plp_vcf_unavailable) {
+        deletedRegionPill = `<span class="data-pill" style="border-color:#fbbf24;color:#fcd34d;">Deleted-region P/LP Search: <strong>VCF unavailable</strong></span>`;
+    }
+}
+const inframeHits = res.parsed_data.inframe_deleted_pathogenic_hits || [];
+const inframeN = inframeHits.length || res.parsed_data.inframe_deleted_pathogenic_hit_count || 0;
+if (!res.parsed_data.junction_partial_exon_primary && (inframeN > 0 || res.parsed_data.inframe_deleted_pathogenic_clinvar_list_link)) {
+    const delLink = res.parsed_data.inframe_deleted_pathogenic_clinvar_list_link;
+    const delLbl = inframeN > 1 ? `Deleted-region P/LP: ${inframeN} matched` : 'Deleted-region P/LP: matched';
+    if (delLink) {
+        deletedRegionPill = `<span class="data-pill" style="border-color:#fca5a5; background: rgba(239, 68, 68, 0.1);"><a href="${delLink}" target="_blank" style="color:#fca5a5; text-decoration: underline; font-weight: bold;">${delLbl}</a></span>`;
+    } else {
+        deletedRegionPill = `<span class="data-pill" style="border-color:#fca5a5; color:#fca5a5; background: rgba(239, 68, 68, 0.1);">${delLbl}</span>`;
+    }
+} else if (!res.parsed_data.junction_partial_exon_primary && res.parsed_data.inframe_deleted_plp_checked) {
+    const search = res.parsed_data.inframe_deleted_pathogenic_clinvar_search_link;
+    const label = 'Deleted-region P/LP Search: <strong>Not Found</strong>';
+    deletedRegionPill = search
+        ? `<span class="data-pill" style="border-color:#5eead4;"><a href="${search}" target="_blank" style="color:#5eead4; text-decoration: underline;">${label}</a></span>`
+        : `<span class="data-pill" style="border-color:#5eead4; color:#5eead4;">${label}</span>`;
+} else if (!res.parsed_data.junction_partial_exon_primary && res.parsed_data.inframe_deleted_plp_vcf_unavailable) {
+    deletedRegionPill = `<span class="data-pill" style="border-color:#fbbf24;color:#fcd34d;">Deleted-region P/LP Search: <strong>VCF unavailable</strong></span>`;
 }
 
 // <10% rule: domain/downstream evidence pills; NMD-escape variants always show domain when checked.
@@ -1233,6 +1439,14 @@ function hgvsDisplayLabel(label) {
     return text;
 }
 
+function mechanismBadge(h) {
+    const badge = String((h && h.mechanism_badge) || '').trim();
+    if (!badge) return '';
+    const tier = String(h.mechanism_tier || '');
+    const color = tier === 'strong' ? '#fca5a5' : (tier === 'weak' ? '#fcd34d' : '#94a3b8');
+    return ` <span style="color:${color};font-weight:600;">${esc(badge)}</span>`;
+}
+
 function downstreamHitLine(h) {
     const label = esc(hgvsDisplayLabel(h.label || h.hgvs_c || ''));
     const hgmd = String(h.source || 'clinvar').toLowerCase() === 'hgmd';
@@ -1240,30 +1454,94 @@ function downstreamHitLine(h) {
     const papers = pubmedLinks(h.pmids, '#fca5a5');
     const paperBit = papers ? ` ${papers}` : '';
     if (hgmd) {
-        const href = String(h.link || '').trim();
-        const name = href
-            ? `<a href="${esc(href)}" target="_blank" style="color:#fca5a5; text-decoration:underline;">${label}</a>`
-            : label;
-        return `${name}${aa}${paperBit}`;
+        return `${label}${aa}${mechanismBadge(h)}${paperBit}`;
     }
     const vid = String(h.clinvar_vid || h.vid || '').replace(/\.0$/, '').trim();
     let record = '';
     if (/^\d+$/.test(vid)) {
         record = ` <a href="https://www.ncbi.nlm.nih.gov/clinvar/variation/${vid}/" target="_blank" style="color:#fca5a5; text-decoration:underline;">[VID: ${esc(vid)}]</a>`;
-    } else if (String(h.link || '').trim()) {
+    } else if (String(h.link || '').trim() && !/hgmd\.cf\.ac\.uk/i.test(h.link)) {
         record = ` <a href="${esc(String(h.link).trim())}" target="_blank" style="color:#fca5a5; text-decoration:underline;">ClinVar</a>`;
     }
-    return `${label}${aa}${record}${paperBit}`;
+    return `${label}${aa}${mechanismBadge(h)}${record}${paperBit}`;
 }
 
-function downstreamHitsBlock(hits) {
+function codingAaFromLabel(label) {
+    const match = String(label || '').match(/c\.(-?\d+)/i);
+    if (!match) return null;
+    const n = Number(match[1]);
+    if (!Number.isFinite(n) || n < 1) return null;
+    return Math.floor((n - 1) / 3) + 1;
+}
+
+function hitsUpstreamOfNextMet(hits) {
+    const nextMet = Number(res.parsed_data.next_methionine_position);
+    return (hits || []).reduce((kept, hit) => {
+        const aa = codingAaFromLabel(hit.label || hit.hgvs_c || hit.c_dot_norm || '');
+        if (nextMet > 1 && aa != null && aa >= nextMet) return kept;
+        kept.push(aa != null ? Object.assign({}, hit, { position: aa }) : Object.assign({}, hit));
+        return kept;
+    }, []);
+}
+
+function upstreamHitLine(h) {
+    const color = '#fca5a5';
+    const label = esc(hgvsDisplayLabel(h.label || h.hgvs_c || ''));
+    const hgmd = String(h.source || '').toLowerCase() === 'hgmd';
+    const aa = h.position != null && h.position !== '' ? ` · aa ${esc(h.position)}` : '';
+    const papers = pubmedLinks(h.pmids, color);
+    const paperBit = papers ? ` ${papers}` : '';
+    if (hgmd) {
+        return `${label}${aa}${mechanismBadge(h)}${paperBit}`;
+    }
+    const vid = String(h.clinvar_vid || h.vid || '').replace(/\.0$/, '').trim();
+    const record = /^\d+$/.test(vid)
+        ? ` <a href="https://www.ncbi.nlm.nih.gov/clinvar/variation/${vid}/" target="_blank" style="color:${color}; text-decoration:underline;">[VID: ${esc(vid)}]</a>`
+        : '';
+    return `${label}${aa}${mechanismBadge(h)}${record}${paperBit}`;
+}
+
+function upstreamListPill(hits) {
+    if (!hits || !hits.length) return '';
+    const gene = res.effective_gene || res.parsed_data.gene_symbol || res.parsed_data.gene || '';
+    const cvHref = clinvarGenePlpSearch(gene);
+    const searches = cvHref
+        ? ` <a href="${esc(cvHref)}" target="_blank" style="color:#fca5a5; text-decoration:underline; margin-left:4px;">(Search ClinVar)</a>`
+        : '';
+    const ordered = hits.slice().sort((a, b) => (Number(a.position) || 0) - (Number(b.position) || 0));
+    const hgmdN = ordered.filter((h) => String(h.source || '').toLowerCase() === 'hgmd').length;
+    const clinvarN = ordered.length - hgmdN;
+    const split = clinvarN && hgmdN ? ` (${clinvarN} ClinVar, ${hgmdN} HGMD)` : '';
+    const lines = ordered.map((hit) => `<div>${upstreamHitLine(hit)}</div>`).join('');
+    return `<div class="eval-allele-wide"><div class="data-pill" style="border-color: #fca5a5; background: rgba(239, 68, 68, 0.1); color: #fca5a5; display: block !important; width: 100%; max-width: 100%; white-space: normal; height: auto; overflow: visible; align-items: stretch;">Upstream of Next Met P/LP: <strong>${ordered.length} matched</strong>${split}${searches}<div style="display:block; font-size:12px; font-weight:normal; opacity:0.9; margin-top:4px; line-height:1.6;">${lines}</div></div></div>`;
+}
+
+function unlinkDeadHgmd(html) {
+    return String(html || '').replace(
+        /<a\b[^>]*href=(["'])[^"']*hgmd\.cf\.ac\.uk[^"']*\1[^>]*>([\s\S]*?)<\/a>/gi,
+        '$2'
+    );
+}
+
+function clinvarGenePlpSearch(gene) {
+    const symbol = String(gene || '').trim();
+    if (!symbol) return '';
+    const term = symbol + '[gene] AND (pathogenic[CLNSIG] OR "likely pathogenic"[CLNSIG])';
+    return 'https://www.ncbi.nlm.nih.gov/clinvar/?term=' + encodeURIComponent(term);
+}
+
+function regionHitsBlock(title, hits, searches) {
     if (!hits || !hits.length) return '';
     const ordered = hits.slice().sort((a, b) => (Number(a.position) || 0) - (Number(b.position) || 0));
     const hgmdN = ordered.filter((h) => String(h.source || '').toLowerCase() === 'hgmd').length;
     const clinvarN = ordered.length - hgmdN;
     const split = clinvarN && hgmdN ? ` (${clinvarN} ClinVar, ${hgmdN} HGMD)` : '';
     const lines = ordered.map(downstreamHitLine).join('<br>');
-    return `<div class="eval-allele-wide"><span class="data-pill" style="border-color: #fca5a5; background: rgba(239, 68, 68, 0.1); color:#fca5a5; display: block; max-width: fit-content;">Downstream P/LP: <strong>${ordered.length} matched</strong>${split}<br><span style="font-size:12px; font-weight:normal; opacity:0.95; margin-top:4px; display:inline-block; line-height:1.6;">${lines}</span></span></div>`;
+    return `<div class="eval-allele-wide"><span class="data-pill" style="border-color: #fca5a5; background: rgba(239, 68, 68, 0.1); color:#fca5a5; display: block; max-width: fit-content;">${title}: <strong>${ordered.length} matched</strong>${split}${searches || ''}<br><span style="font-size:12px; font-weight:normal; opacity:0.95; margin-top:4px; display:inline-block; line-height:1.6;">${lines}</span></span></div>`;
+}
+
+function downstreamHitsBlock(hits) {
+    return regionHitsBlock('Downstream P/LP', hits, '');
 }
 
 function downstreamPlpNotFoundPill(dir) {
@@ -1300,14 +1578,12 @@ if (showTruncEvidencePills) {
         } else {
             autoPill = `<span class="data-pill" style="border-color: #fca5a5; background: rgba(239, 68, 68, 0.1); color:#fca5a5;">${dir} P/LP Search: <strong>Found!</strong></span>`;
         }
-    } else if (isUnder10 && res.parsed_data.auto_upstream_pathogenic && dir.includes('Upstream')) {
-        const usN = res.parsed_data.upstream_pathogenic_clinvar_count || res.parsed_data.upstream_pathogenic_hit_count || 0;
-        const usLink = res.parsed_data.upstream_pathogenic_clinvar_list_link || res.parsed_data.auto_upstream_pathogenic_link;
-        const usLbl = usN > 1 ? `${dir} P/LP: ${usN} matched` : `${dir} P/LP: matched`;
-        if (usLink) {
-            autoPill = `<span class="data-pill" style="border-color: #fca5a5; background: rgba(239, 68, 68, 0.1);"><a href="${usLink}" target="_blank" style="color:#fca5a5; text-decoration: underline; font-weight: bold;">${usLbl}</a></span>`;
-        } else {
-            autoPill = `<span class="data-pill" style="border-color: #fca5a5; background: rgba(239, 68, 68, 0.1); color:#fca5a5;">${dir} P/LP Search: <strong>Found!</strong></span>`;
+    } else if (isUnder10 && dir.includes('Upstream')) {
+        const upstreamHits = hitsUpstreamOfNextMet(res.parsed_data.upstream_pathogenic_hits);
+        if (upstreamHits.length) {
+            upstreamListHtml = upstreamListPill(upstreamHits);
+        } else if (res.parsed_data.upstream_plp_scan_performed || res.parsed_data.auto_upstream_pathogenic) {
+            autoPill = `<span class="data-pill">Upstream of Next Met P/LP Search: <strong>Not Found</strong></span>`;
         }
     } else if (isUnder10) {
         autoPill = downstreamPlpNotFoundPill(dir);
@@ -1316,7 +1592,7 @@ if (showTruncEvidencePills) {
     autoPill = downstreamPlpNotFoundPill('Downstream');
 } else if (upstreamScanDone && !res.parsed_data.auto_upstream_pathogenic) {
     autoPill = `<span class="data-pill">Upstream P/LP Search: <strong>Not Found</strong></span>`;
-} else if (res.parsed_data.has_pathogenic_in_deleted_exon) {
+} else if (!res.parsed_data.junction_partial_exon_primary && res.parsed_data.has_pathogenic_in_deleted_exon) {
     const skN2 = res.parsed_data.skipped_exon_pathogenic_clinvar_count || res.parsed_data.skipped_exon_pathogenic_hit_count || 1;
     const skLink2 = res.parsed_data.skipped_exon_pathogenic_clinvar_list_link || res.parsed_data.deleted_exon_pathogenic_link;
     const skLbl2 = skN2 > 1 ? `Skipped exon P/LP: ${skN2} matched` : `Skipped exon P/LP: matched`;
@@ -1327,24 +1603,42 @@ if (showTruncEvidencePills) {
     }
 } else if (res.parsed_data.auto_downstream_pathogenic || res.parsed_data.auto_upstream_pathogenic) {
     const dsLinkFb = res.parsed_data.downstream_pathogenic_clinvar_list_link || res.parsed_data.auto_downstream_pathogenic_link;
-    const usLinkFb = res.parsed_data.upstream_pathogenic_clinvar_list_link || res.parsed_data.auto_upstream_pathogenic_link;
     const dsHitsFb = res.parsed_data.downstream_pathogenic_hits || [];
     const dsNFb = dsHitsFb.length || res.parsed_data.downstream_pathogenic_hit_count || res.parsed_data.downstream_pathogenic_clinvar_count || 0;
-    const usNFb = res.parsed_data.upstream_pathogenic_clinvar_count || 0;
-    if (dsLinkFb) {
+    const upstreamHitsFb = hitsUpstreamOfNextMet(res.parsed_data.upstream_pathogenic_hits);
+    if (upstreamHitsFb.length && (res.parsed_data.met_reinitiation || res.parsed_data.consequence === 'start_lost')) {
+        upstreamListHtml = upstreamListPill(upstreamHitsFb);
+    } else if (dsLinkFb) {
         const dsLblFb = dsNFb > 1 ? `Downstream P/LP: ${dsNFb} matched` : 'Downstream P/LP: matched';
         autoPill = `<span class="data-pill" style="border-color: #fca5a5; background: rgba(239, 68, 68, 0.1);"><a href="${dsLinkFb}" target="_blank" style="color:#fca5a5; text-decoration: underline; font-weight: bold;">${dsLblFb}</a></span>`;
-    } else if (usLinkFb) {
-        const usLblFb = usNFb > 1 ? `Upstream P/LP: ${usNFb} matched` : 'Upstream P/LP: matched';
-        autoPill = `<span class="data-pill" style="border-color: #fca5a5; background: rgba(239, 68, 68, 0.1);"><a href="${usLinkFb}" target="_blank" style="color:#fca5a5; text-decoration: underline; font-weight: bold;">${usLblFb}</a></span>`;
     } else {
         autoPill = `<span class="data-pill" style="border-color: #fca5a5; color: #fca5a5; background: rgba(239, 68, 68, 0.1);">Found Pathogenic Variant Nearby</span>`;
     }
 }
 
-const downstreamHitsHtml = downstreamHitsBlock(res.parsed_data.downstream_pathogenic_hits);
+const severeCtermLoss = truncFracVal > TRUNC_SEVERE_THRESHOLD;
+const downstreamHitsHtml = severeCtermLoss
+    ? ''
+    : downstreamHitsBlock(res.parsed_data.downstream_pathogenic_hits);
 if (downstreamHitsHtml && /Downstream P\/LP:/i.test(autoPill)) {
     autoPill = '';
+}
+
+let scrambledPill = '';
+const scramHits = res.parsed_data.scrambled_pathogenic_hits || [];
+const scramLo = Number(res.parsed_data.scrambled_aa_lo) || 0;
+const scramHi = Number(res.parsed_data.scrambled_aa_hi) || 0;
+const scramSpan = scramLo > 0 && scramHi >= scramLo ? ` (aa ${scramLo}–${scramHi})` : '';
+if (severeCtermLoss) {
+    scrambledPill = '';
+} else if (scramHits.length) {
+    const listLink = res.parsed_data.scrambled_pathogenic_clinvar_list_link;
+    const searches = listLink
+        ? ` <a href="${esc(listLink)}" target="_blank" style="color:#fca5a5; text-decoration:underline; margin-left:4px;">(ClinVar list)</a>`
+        : '';
+    scrambledPill = regionHitsBlock('Scrambled C-terminus P/LP' + scramSpan, scramHits, searches);
+} else if (res.parsed_data.scrambled_plp_scan_performed) {
+    scrambledPill = `<span class="data-pill">Scrambled C-terminus${scramSpan} P/LP Search: <strong>Not Found</strong></span>`;
 }
 
 if (skippedExonPill && autoPill && /Skipped exon P\/LP/i.test(autoPill) && /Skipped exon P\/LP/i.test(skippedExonPill)) {
@@ -1386,9 +1680,7 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
     let search_p = res.parsed_data.p_allele_search_link || '#';
     let search_hgmd_c = res.parsed_data.hgmd_c_allele_search_link || '';
     let search_hgmd_p = res.parsed_data.hgmd_p_allele_search_link || '';
-    const hgmdSearch = (href, color) => href
-        ? ` <a href="${href}" target="_blank" style="color:${color}; text-decoration: underline; margin-left:4px;">(Search HGMD)</a>`
-        : '';
+    const hgmdSearch = () => '';
     const escHtml = (value) => String(value || '').replace(/[&<>]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[ch]));
     const pmidIds = (list) => {
         const ids = [];
@@ -1417,9 +1709,7 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
     };
     const hgmdTrueAltRows = (rows) => (rows || []).map((a) => {
         const label = escHtml(a.hgvs_c);
-        const name = a.link
-            ? `<a href="${a.link}" target="_blank" style="color:#fbbf24; text-decoration:underline;">${label}</a>`
-            : label;
+        const name = label;
         const tag = escHtml(a.tag || 'DM');
         const papers = pmidBrackets(a.pmids, '#fbbf24');
         return `${name} (HGMD ${tag})${papers ? ` ${papers}` : ''}`;
@@ -1431,7 +1721,7 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
             let det = res.parsed_data.different_pathogenic_details;
             let p_str = det.hgvs_p || det.hgvs_c || 'Pathogenic Colocalization';
             const hgmdPm5 = String(det.source || '') === 'HGMD' || (!det.vid && det.link);
-            const pm5Href = hgmdPm5 ? det.link : `https://www.ncbi.nlm.nih.gov/clinvar/variation/${det.vid}/`;
+            const pm5Href = hgmdPm5 ? '' : `https://www.ncbi.nlm.nih.gov/clinvar/variation/${det.vid}/`;
             const pm5Cite = hgmdPm5
                 ? `HGMD ${escHtml(det.tag || 'DM')}`
                 : `[VID: ${escHtml(det.vid)}]`;
@@ -1478,10 +1768,11 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
     }
     
     function _alleleLabel(a) {
-        const c = a.hgvs_c || '';
-        const p = a.hgvs_p || '';
-        if (p && c && c !== p) return `${c} (${p})`;
-        return p || c || '?';
+        const c = (a.display_hgvs_c || a.hgvs_c || '');
+        const p = (a.display_hgvs_p || a.hgvs_p || a.amino || '');
+        const alias = a.alias ? ` ${a.alias}` : '';
+        if (p && c && c !== p) return `${c} (${p})${alias}`;
+        return (p || c || '?') + alias;
     }
 
     if (res.parsed_data.same_protein_position_alleles && res.parsed_data.same_protein_position_alleles.length > 0) {
@@ -1508,7 +1799,7 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
         .concat(res.parsed_data.hgmd_nucleotide_alternates || [])
         .concat(res.parsed_data.hgmd_amino_acid_alternates || [])
         .forEach((row) => {
-          if (!row || aaChangeKey(row.amino) !== userAaKey) return;
+          if (!row || aaChangeKey(row.display_hgvs_p || row.amino) !== userAaKey) return;
           if (String(row.tag || '').toUpperCase().indexOf('DM') !== 0) return;
           if (derivedPs1.some((have) => cKey(have.hgvs_c) === cKey(row.hgvs_c))) return;
           derivedPs1.push(Object.assign({ source: 'HGMD', hgvs_p: row.amino }, row));
@@ -1517,17 +1808,14 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
     const ps1Alleles = storedPs1.length ? storedPs1 : derivedPs1;
     if (ps1Alleles.length || res.parsed_data.identical_pathogenic) {
       const ps1Lines = ps1Alleles.map((a) => {
-        const cdot = escHtml(a.hgvs_c || '');
-        const protein = escHtml(a.hgvs_p || a.amino || '');
+        const cdot = escHtml(a.display_hgvs_c || a.hgvs_c || '');
+        const protein = escHtml(a.display_hgvs_p || a.hgvs_p || a.amino || '');
         let name = cdot;
         if (protein && protein !== cdot) name += (name ? ' (' + protein + ')' : protein);
         if (!name) name = 'Same amino acid change';
         if (a.source === 'HGMD' || a.tag) {
           const papers = pmidBrackets(a.pmids, '#fb7185');
-          const linked = a.link
-            ? `<a href="${a.link}" target="_blank" style="color:#fb7185; text-decoration:underline;">${name}</a>`
-            : name;
-          return `${linked} (HGMD ${escHtml(a.tag || 'DM')})${papers ? ` ${papers}` : ''}`;
+          return `${name} (HGMD ${escHtml(a.tag || 'DM')})${papers ? ` ${papers}` : ''}`;
         }
         const vid = String(a.vid || '').trim();
         const sig = escHtml(a.significance || 'Pathogenic');
@@ -1549,27 +1837,27 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
     const pm5Alleles = res.parsed_data.pm5_local_alleles || [];
     const pm5C = {};
     pm5Alleles.forEach((a) => { pm5C[cKey(a.hgvs_c)] = true; });
-    const hgmdSameAa = hgmdAmino.filter((row) => {
-      if (!row || !cKey(row.hgvs_c) || pm5C[cKey(row.hgvs_c)]) return false;
-      const key = aaChangeKey(row.amino);
+        const hgmdSameAa = hgmdAmino.filter((row) => {
+      const rowC = cKey(row.display_hgvs_c || row.c_dot_norm || row.hgvs_c);
+      if (!row || !rowC || pm5C[rowC] || pm5C[cKey(row.hgvs_c)]) return false;
+      const key = aaChangeKey(row.display_hgvs_p || row.amino);
       return !(userAaKey && key && key === userAaKey);
     });
     if (pm5Alleles.length > 0 || hgmdSameAa.length > 0) {
         let totalPM5 = pm5Alleles.length + hgmdSameAa.length;
         let hsText = pm5Alleles.map(a => `${_alleleLabel(a)} (${a.significance}) [ClinVar Variation ID: ${a.vid || '?'}]`).join(', ');
-        const hgmdPlainAa = hgmdSameAa.map(a => `${a.hgvs_c}${a.amino ? ` (${a.amino})` : ''} (HGMD ${a.tag || 'DM'})${pmidIds(a.pmids).length ? ` [PMID: ${pmidIds(a.pmids).join('] [PMID: ')}]` : ''}`).join(', ');
+        const hgmdPlainAa = hgmdSameAa.map(a => `${a.display_hgvs_c || a.hgvs_c}${(a.display_hgvs_p || a.amino) ? ` (${a.display_hgvs_p || a.amino})` : ''} (HGMD ${a.tag || 'DM'})${pmidIds(a.pmids).length ? ` [PMID: ${pmidIds(a.pmids).join('] [PMID: ')}]` : ''}${a.alias ? ` ${a.alias}` : ''}`).join(', ');
         if (hgmdPlainAa) hsText = hsText ? `${hsText}, ${hgmdPlainAa}` : hgmdPlainAa;
         let uiHsText = pm5Alleles.map(a => {
             const papers = pmidBrackets(pmidsForC(a.hgvs_c), '#a855f7');
             return `${_alleleLabel(a)} (${a.significance}) <a href="https://www.ncbi.nlm.nih.gov/clinvar/variation/${a.vid}/" target="_blank" style="color:#a855f7; text-decoration:underline;">[VID: ${a.vid || '?'}]</a>${papers ? ` ${papers}` : ''}`;
         }).concat(hgmdSameAa.map((a) => {
-            const label = escHtml(a.hgvs_c);
-            const name = a.link
-                ? `<a href="${a.link}" target="_blank" style="color:#a855f7; text-decoration:underline;">${label}</a>`
-                : label;
-            const prot = a.amino ? ` (${escHtml(a.amino)})` : '';
+            const label = escHtml(a.display_hgvs_c || a.hgvs_c);
+            const name = label;
+            const prot = (a.display_hgvs_p || a.amino) ? ` (${escHtml(a.display_hgvs_p || a.amino)})` : '';
+            const alias = a.alias ? ` ${escHtml(a.alias)}` : '';
             const papers = pmidBrackets(a.pmids, '#a855f7');
-            return `${name}${prot} (HGMD ${escHtml(a.tag || 'DM')})${papers ? ` ${papers}` : ''}`;
+            return `${name}${prot} (HGMD ${escHtml(a.tag || 'DM')})${papers ? ` ${papers}` : ''}${alias}`;
         })).join('<br>');
         
         if (fullTheoretical === "None found.") fullTheoretical = `PM5 Local Alleles: ${hsText}`;
@@ -1606,10 +1894,28 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
 
 }
 
+function maneRoleText(row) {
+  const role = String((row && row.mane_role) || '');
+  const ref = String((row && row.refseq) || '').split('.')[0].toUpperCase();
+  const mane = String((row && row.mane_select) || '').split('.')[0].toUpperCase();
+  const plus = String((row && row.mane_plus_clinical) || '').split('.')[0].toUpperCase();
+  const bits = [];
+  if (role.indexOf('mane_select') !== -1 || (ref && mane && ref === mane)) bits.push('[MANE Select]');
+  if (role.indexOf('mane_plus_clinical') !== -1 || (ref && plus && ref === plus)) bits.push('[MANE Plus Clinical]');
+  return bits.join(' ');
+}
+
+function maneRoleRank(row) {
+  const text = maneRoleText(row);
+  if (text.indexOf('[MANE Select]') !== -1) return 0;
+  if (text.indexOf('[MANE Plus Clinical]') !== -1) return 1;
+  return 2;
+}
+
 function refseqSynonymBlock(pd) {
   const rows = (pd && pd.refseq_nm_synonyms) || [];
   const user = String((pd && pd.transcript) || '').split('.')[0].toUpperCase();
-  const others = [];
+  const picked = [];
   const seen = {};
   rows.forEach((row) => {
     if (!row || typeof row !== 'object' || row.user_input) return;
@@ -1618,8 +1924,14 @@ function refseqSynonymBlock(pd) {
     const full = String(row.full || ((row.refseq || '') + ':' + (row.hgvs_c || ''))).trim();
     if (!full || seen[full]) return;
     seen[full] = true;
+    picked.push(row);
+  });
+  picked.sort((a, b) => maneRoleRank(a) - maneRoleRank(b));
+  const others = picked.map((row) => {
+    const full = String(row.full || ((row.refseq || '') + ':' + (row.hgvs_c || ''))).trim();
     const protein = String(row.hgvs_p || '').trim();
-    others.push(esc(full) + (protein ? ' (' + esc(protein) + ')' : ''));
+    const badges = maneRoleText(row);
+    return esc(full) + (protein ? ' (' + esc(protein) + ')' : '') + (badges ? ' <strong>' + esc(badges) + '</strong>' : '');
   });
   if (!others.length) return '';
   const links = (pd && pd.refseq_browser_links) || {};
@@ -1638,8 +1950,13 @@ let refseqSynonymPill = refseqSynonymBlock(res.parsed_data);
 
 let clinvarScanPill = buildLocalClinvarScanPill(res.parsed_data);
 
+let junctionDelPill = '';
+if (res.parsed_data.junction_partial_exon_label) {
+    const jNote = String(res.parsed_data.junction_terminus_note || '').trim();
+    junctionDelPill = `<div class="eval-allele-wide"><span class="data-pill" style="border-color: #38bdf8; background: rgba(56, 189, 248, 0.12); color: #7dd3fc; display: block; max-width: fit-content;">Primary mechanism: <strong>${esc(res.parsed_data.junction_partial_exon_label)}</strong>${jNote ? `<br><span style="font-size:11px;font-weight:normal;opacity:0.95;margin-top:4px;display:inline-block;line-height:1.5;">${esc(jNote)}</span>` : ''}</span></div>`;
+}
 let exonicFsPrimaryPill = '';
-if (res.parsed_data.exonic_indel_frameshift_primary) {
+if (res.parsed_data.exonic_indel_frameshift_primary && !res.parsed_data.junction_partial_exon_primary) {
     exonicFsPrimaryPill = `<div class="eval-allele-wide"><span class="data-pill" style="border-color: #38bdf8; background: rgba(56, 189, 248, 0.12); color: #7dd3fc; display: block; max-width: fit-content;">Primary mechanism: <strong>exonic frameshift → PTC</strong><br><span style="font-size:11px;font-weight:normal;opacity:0.9;margin-top:4px;display:inline-block;line-height:1.5;">Splice-site overlap is secondary unless RNA confirms aberrant splicing as the dominant product.</span></span></div>`;
 }
 
@@ -1651,7 +1968,7 @@ let grPill = `<span class="data-pill" style="border-color: rgba(255,255,255,0.2)
 let litPillId = "litPill_" + Date.now();
 let litPill = false ? `<span id="${litPillId}" class="data-pill" style="border-color: #f59e0b; background: rgba(245, 158, 11, 0.1); color: #fcd34d;">PDF Download: <strong>In Progress...</strong></span>` : '';
 
-let hgmdBadge = `<span class="data-pill">HGMD: <strong><a href="${res.parsed_data.hgmd_link}" target="_blank" style="color:var(--primary); text-decoration:underline;">Search</a></strong></span>`;
+let hgmdBadge = `<span class="data-pill">HGMD: <strong>Not found</strong></span>`;
 if (res.parsed_data.hgmd_local && res.parsed_data.hgmd_local !== "HGMD: Not Found") {
     let hgmdText = res.parsed_data.hgmd_local.replace("HGMD: ", "");
     hgmdText = hgmdText.replace(/\[PMID: ([\d.]+)\]/, (match, pmid) => {
@@ -1678,7 +1995,7 @@ if (Array.isArray(res.parsed_data.hgmd_excel_pmids) && res.parsed_data.hgmd_exce
         if (res.parsed_data.hgmd_local && res.parsed_data.hgmd_local !== "HGMD: Not Found") {
             hgmdBadge = hgmdBadge.replace('</strong></span>', `${tail}</strong></span>`);
         } else {
-            hgmdBadge = `<span class="data-pill" style="border-color: #f59e0b; background: rgba(245, 158, 11, 0.1); color: #fcd34d;">HGMD: <strong><a href="${res.parsed_data.hgmd_link}" target="_blank" style="color:#fcd34d;text-decoration:underline;">Search</a>${tail}</strong></span>`;
+            hgmdBadge = `<span class="data-pill" style="border-color: #f59e0b; background: rgba(245, 158, 11, 0.1); color: #fcd34d;">HGMD: <strong>${tail}</strong></span>`;
         }
     }
 }
@@ -1740,6 +2057,18 @@ const _isSpliceCtx = (
     || res.parsed_data.canonical_splice_junction
 );
 let _svPayload = res.parsed_data.splice_viz || null;
+if (_svPayload && res.parsed_data.met_reinitiation) {
+    const loc = nextMetLocus(res.parsed_data);
+    if (loc && loc.exon && loc.met > 1) {
+        _svPayload = Object.assign({}, _svPayload, {
+            next_met_reinitiation: true,
+            next_met_exon_rank: loc.exon,
+            next_met_aa: loc.met,
+            next_met_nt_in_exon: loc.nt,
+            first_mrna_utr: _svPayload.first_mrna_utr || !!res.parsed_data.first_mrna_exon_is_non_coding,
+        });
+    }
+}
 if (!_svPayload && _isSpliceCtx) {
     _svPayload = {
         eligible: false,
@@ -1832,7 +2161,7 @@ ${res.parsed_data.spliceai_narrative ? `<div style="padding: 10px 12px; backgrou
 ${((res.parsed_data.spliceai_junction_model_preferred || res.parsed_data.spliceai_competing_splice_isoforms) && res.parsed_data.splice_model_interpretation) ? `<div style="padding: 10px 12px; background: rgba(16, 185, 129, 0.08); border-radius: 4px; font-size: 0.88em; color: #d1fae5; line-height: 1.45;"><strong style="color:#6ee7b7;">Splice model:</strong> ${String(res.parsed_data.splice_model_interpretation).replace(/</g, '&lt;')}</div>` : ''}
 ${junctionInsertHtml}
 ${(res.parsed_data.nmd_junction_model_truncation_fraction != null && res.parsed_data.nmd_junction_model_truncation_fraction !== undefined && !res.parsed_data.splice_suppress_parallel_junction_ui) ? `<div style="padding: 8px 12px; background: rgba(59, 130, 246, 0.08); border-radius: 4px; font-size: 0.85em; color: #dbeafe; line-height: 1.4;"><strong style="color:#93c5fd;">Cryptic junction isoform</strong> (acceptor/donor gain product): &approx; <strong>${(100 * res.parsed_data.nmd_junction_model_truncation_fraction).toFixed(1)}%</strong> C-term lost${res.parsed_data.junction_model_hgvs_p ? ` — ${res.parsed_data.junction_model_hgvs_p}` : ''}. <span style="color:#94a3b8;">Parallel to whole-exon skip when SpliceAI shows competing gain vs loss.</span></div>` : ''}
-${res.parsed_data.splice_products_panel_html ? `<div class="splice-products-panel" style="padding: 10px 12px; background: rgba(255, 255, 255, 0.05); border-radius: 4px; font-size: 0.9em; color: var(--sv-ink, #e2e8f0); line-height: 1.5;"><strong style="color:#93c5fd;">Splice products</strong> <span style="color:var(--sv-muted,#94a3b8);font-size:0.82em;display:block;margin:4px 0 10px;">Each product uses the same field order: SpliceAI signal → geometry → frame → protein → PTC → length → NMD${res.parsed_data.early_oof_exon_skip_next_met ? ' → 5′ next Met' : ''}.</span>${earlyOofNextMetNarrative(res.parsed_data.splice_products_panel_html, res.parsed_data)}</div>` : ''}
+${res.parsed_data.splice_products_panel_html ? `<div class="splice-products-panel" style="padding: 10px 12px; background: rgba(255, 255, 255, 0.05); border-radius: 4px; font-size: 0.9em; color: var(--sv-ink, #e2e8f0); line-height: 1.5;"><strong style="color:#93c5fd;">Splice products</strong> <span style="color:var(--sv-muted,#94a3b8);font-size:0.82em;display:block;margin:4px 0 10px;">Each product uses the same field order: SpliceAI signal → geometry → frame → protein → PTC → length → NMD${res.parsed_data.early_oof_exon_skip_next_met ? ' → 5′ next Met' : ''}.</span>${(/Isoform summary/i.test(res.parsed_data.splice_products_panel_html) ? '' : (isoformSummaryHtml(res.parsed_data) ? isoformSummaryHtml(res.parsed_data) + '<br><br>' : ''))}${earlyOofNextMetNarrative(res.parsed_data.splice_products_panel_html, res.parsed_data)}</div>` : ''}
 ${!res.parsed_data.splice_products_panel_html && res.parsed_data.splice_frame_math ? `<div style="padding: 10px; background: rgba(255, 255, 255, 0.05); border-radius: 4px; font-size: 0.9em; color: #e2e8f0; line-height: 1.4;"><strong>Splice products:</strong> ${res.parsed_data.splice_frame_math}</div>` : ''}
 ${!res.parsed_data.splice_products_panel_html && res.parsed_data.spliceai_secondary_splice_frame_math ? `<div style="padding: 10px; background: rgba(251, 191, 36, 0.07); border-radius: 4px; font-size: 0.9em; color: #fef3c7; line-height: 1.45;"><strong style="color:#fcd34d;">Parallel whole-exon skip (second splice-site hypothesis)</strong>${res.parsed_data.spliceai_secondary_splice_frame_math}</div>` : ''}
 ${!res.parsed_data.splice_products_panel_html && res.parsed_data.deep_intronic_primary_splice_math ? `<div style="padding: 10px; background: rgba(16, 185, 129, 0.08); border-radius: 4px; font-size: 0.9em; color: #d1fae5; line-height: 1.45;"><strong style="color:#6ee7b7;">Splice products — primary</strong><div style="margin-top:8px;">${res.parsed_data.deep_intronic_primary_splice_math}</div></div>` : ''}
@@ -1895,14 +2224,18 @@ ${(() => {
   <div class="eval-allele-stack">
 ${refseqSynonymPill}
 ${clinvarScanPill}
+${junctionDelPill}
 ${exonicFsPrimaryPill}
 ${altPill}
 ${ps1Pill}
 ${pm5LocalPill}
 ${hotspotPill}
+${upstreamListHtml}
 ${autoPill}
 ${downstreamHitsHtml}
+${scrambledPill}
 ${skippedExonPill}
+${deletedRegionPill}
 ${domainPill}
 ${litPill}${mechanismAlertPill}
   </div>
@@ -1914,7 +2247,7 @@ ${(res.literature && res.literature.functional_summary) ? literatureReviewSectio
 ${res.parsed_data.logic_explanation ? `<section class="eval-section logic-evidence-section"><h3 class="eval-section-title">Evidence</h3>${presentLogicEvidence(res.parsed_data.logic_explanation, res.parsed_data)}</section>` : ''}
       `;
     return {
-      html: panelHtml,
+      html: unlinkDeadHgmd(panelHtml),
       copyText: buildReviewCopyText(res, { csq, displayCsq }),
     };
   }

@@ -337,6 +337,28 @@ def _annotator_for_env() -> LocalGnomad:
     return _annotator
 
 
+def _parse_vep_vcf_string(vcf_string):
+    """Ensembl ``vcf_string`` (``X-101357543-GT-G``) as chr, pos, ref, alt.
+
+    A coding deletion's ``allele_string`` is ``A/-``. gnomAD is indexed as the
+    left-aligned VCF allele, one base upstream.
+    """
+    parts = str(vcf_string or "").strip().split("-")
+    if len(parts) < 4:
+        return None
+    alt = (parts[-1] or "").upper()
+    ref = (parts[-2] or "").upper()
+    pos_s = parts[-3]
+    chrom = "-".join(parts[:-3]).strip()
+    if not chrom or not pos_s.isdigit() or not ref or not alt:
+        return None
+    if ref in "-." or alt in "-.":
+        return None
+    if not chrom.lower().startswith("chr"):
+        chrom = "chr" + chrom
+    return chrom, int(pos_s), ref, alt
+
+
 def apply_local_gnomad(parsed_data: dict, lookup=None) -> bool:
     """Fill gnomad_af from the configured files. Returns False when no path is set."""
     if not local_gnomad_configured():
@@ -345,17 +367,21 @@ def apply_local_gnomad(parsed_data: dict, lookup=None) -> bool:
         return True
     parsed_data["_gnomad_local_applied"] = True
 
-    chrom = parsed_data.get("grch38_chrom") or parsed_data.get("chrom")
-    pos = parsed_data.get("grch38_start") or parsed_data.get("pos")
-    ref = str(parsed_data.get("ref") or "").upper()
-    alt = str(parsed_data.get("alt") or "").upper()
-    try:
-        pos_i = int(pos)
-    except (TypeError, ValueError):
-        pos_i = 0
-    if not chrom or pos_i <= 0 or not ref or not alt:
-        parsed_data["gnomad_af_source"] = "local_unmapped"
-        return True
+    vcf_allele = _parse_vep_vcf_string(parsed_data.get("vep_vcf_string"))
+    if vcf_allele:
+        chrom, pos_i, ref, alt = vcf_allele
+    else:
+        chrom = parsed_data.get("grch38_chrom") or parsed_data.get("chrom")
+        pos = parsed_data.get("grch38_start") or parsed_data.get("pos")
+        ref = str(parsed_data.get("ref") or "").upper()
+        alt = str(parsed_data.get("alt") or "").upper()
+        try:
+            pos_i = int(pos)
+        except (TypeError, ValueError):
+            pos_i = 0
+        if not chrom or pos_i <= 0 or not ref or not alt or ref in "-." or alt in "-.":
+            parsed_data["gnomad_af_source"] = "local_unmapped"
+            return True
 
     found = (lookup or _annotator_for_env().lookup)(str(chrom), pos_i, ref, alt)
     if not found.get("queried"):

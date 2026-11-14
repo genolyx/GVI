@@ -8,6 +8,7 @@ from vc_engine.hgvs import (
     _myvariant_c_dot_tail_norm,
     _normalize_dna_hgvs_prefix,
     _vep_hgvs_query,
+    vep_hgvs_attempt_list,
 )
 from vc_engine.hgmd import _hgmd_lookup_keys, _hgmd_ordered_candidate_keys
 from vc_engine.lit_index import _normalize_c_dot
@@ -26,6 +27,8 @@ def test_normalize_preserves_n_and_r():
     assert _normalize_dna_hgvs_prefix("r.109g>u") == "r.109g>u"
     assert _normalize_dna_hgvs_prefix("c.100A>G") == "c.100A>G"
     assert _normalize_dna_hgvs_prefix("109G>T") == "c.109G>T"
+    assert _normalize_dna_hgvs_prefix("C.1142DEL") == "c.1142del"
+    assert _normalize_dna_hgvs_prefix("C.1142del") == "c.1142del"
     assert _normalize_c_dot("n.109G>T") == "n.109G>T"
 
 
@@ -42,10 +45,37 @@ def test_tail_norm_strips_n_prefix():
     assert _hgvs_c_dot_alleles_equal("n.109G>T", "NR_003137.2:n.109G>T".split(":")[-1])
 
 
-def test_vep_query_accepts_nr():
-    assert _vep_hgvs_query("NR_003137.2", "n.109G>T", "RNU4-2") == "NR_003137:n.109G>T"
-    assert _vep_hgvs_query("NM_000827.4", "c.100A>G", "GRIA1") == "NM_000827:c.100A>G"
+def test_vep_query_keeps_transcript_version():
+    assert _vep_hgvs_query("NR_003137.2", "n.109G>T", "RNU4-2") == "NR_003137.2:n.109G>T"
+    assert _vep_hgvs_query("NM_000827.4", "c.100A>G", "GRIA1") == "NM_000827.4:c.100A>G"
+    assert _vep_hgvs_query("NM_000061.3", "C.1142DEL", "BTK") == "NM_000061.3:c.1142del"
+    assert _vep_hgvs_query("NM_001326320.2", "c.-56+1G>T", "CELF2") == "NM_001326320.2:c.-56+1G>T"
     assert _vep_hgvs_query("", "n.109G>T", "RNU4-2") == "RNU4-2:n.109G>T"
+
+
+def test_moved_locus_clears_broad_spliceai():
+    from vc_engine.analyze import _invalidate_broad_spliceai_for_new_locus
+
+    scored = {"spliceai_fetched": True, "spliceai_ds_dl": 0.01, "spliceai_dp_dl": -1}
+    assert _invalidate_broad_spliceai_for_new_locus(scored) is True
+    assert "spliceai_fetched" not in scored
+    assert "spliceai_ds_dl" not in scored
+    pasted = {"spliceai_fetched": True, "spliceai_from_emg": True, "spliceai_ds_dl": 0.5}
+    assert _invalidate_broad_spliceai_for_new_locus(pasted) is False
+    assert pasted["spliceai_ds_dl"] == 0.5
+
+
+def test_vep_attempts_skip_gene_when_accession_requested():
+    attempts = vep_hgvs_attempt_list(
+        "NM_001326320.2", "c.-56+1G>T", "CELF2", "ENST00000360900"
+    )
+    assert attempts == [
+        "NM_001326320.2:c.-56+1G>T",
+        "NM_001326320:c.-56+1G>T",
+        "ENST00000360900:c.-56+1G>T",
+    ]
+    assert not any(q.startswith("CELF2:") for q in attempts)
+    assert vep_hgvs_attempt_list("", "c.100A>G", "GRIA1") == ["GRIA1:c.100A>G"]
 
 
 def test_lit_and_hgmd_do_not_invent_c_n():

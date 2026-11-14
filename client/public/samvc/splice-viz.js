@@ -43,12 +43,22 @@ function buildSpliceVizHtml(sv, opts) {
     };
 
     const metBadgeHtml = (rank, cfg) => {
-        const metRank = (cfg && cfg.startCodonExonRank != null) ? parseInt(cfg.startCodonExonRank, 10) : null;
+        const reinit = cfg && cfg.reinitFromRank != null;
+        const metRank = reinit
+            ? parseInt(cfg.reinitFromRank, 10)
+            : ((cfg && cfg.startCodonExonRank != null) ? parseInt(cfg.startCodonExonRank, 10) : null);
         if (metRank == null || isNaN(metRank) || parseInt(rank, 10) !== metRank) return '';
-        const tip = (metRank > 1)
-            ? T('Coding starts in exon ' + metRank + '; exon 1 is 5\u2032 UTR.')
-            : T('Start codon (AUG) — original Met.');
-        return '<span class="splice-met" style="position:absolute;left:6px;top:2px;font-size:0.48rem;font-weight:800;color:#fde68a;line-height:1;'
+        let posStyle = 'left:6px;top:2px;';
+        if (reinit && cfg.reinitFraction != null && !isNaN(parseFloat(cfg.reinitFraction))) {
+            const f = Math.min(0.94, Math.max(0.06, parseFloat(cfg.reinitFraction)));
+            posStyle = 'left:' + (f * 100) + '%;top:2px;transform:translateX(-50%);';
+        }
+        const tip = reinit
+            ? T('Next in-frame Met' + (cfg.reinitAa != null && cfg.reinitAa !== '' ? ' (aa ' + cfg.reinitAa + ')' : '') + '. Re-initiated translation starts here. Exons 5\u2032 of this Met, including a 5\u2032 UTR exon, are not on this mRNA.')
+            : ((metRank > 1)
+                ? T('Coding starts in exon ' + metRank + '; exon 1 is 5\u2032 UTR.')
+                : T('Start codon (AUG) — original Met.'));
+        return '<span class="splice-met" style="position:absolute;' + posStyle + 'font-size:0.48rem;font-weight:800;color:#fde68a;line-height:1;'
             + 'text-shadow:0 0 6px rgba(253,224,106,0.45);z-index:2;" title="' + tip + '">Met</span>';
     };
 
@@ -95,11 +105,23 @@ function buildSpliceVizHtml(sv, opts) {
         const skip2Rank = cfg.skip2Rank;
         let st = 'background:#1e7386;border:1px solid #3db0c7;';
         let tip = 'Exon ' + r + ' \u2014 ' + (cfg.lenBp || '') + ' coding bp';
-        if ((mode === 'skip' || mode === 'skip-pre') && skipRank != null && r === skipRank) {
-            st = 'background:repeating-linear-gradient(135deg,rgba(244,63,94,0.22),rgba(244,63,94,0.22) 4px,rgba(20,20,30,0.4) 4px,rgba(20,20,30,0.4) 8px);border:1px dashed #f43f5e;opacity:0.85;';
-            tip = 'Exon ' + r + ' \u2014 removed by whole-exon skip in this isoform';
+        const skipHere = (mode === 'skip' || mode === 'skip-pre') && skipRank != null && r === skipRank;
+        const skip2Here = (mode === 'skip2' || mode === 'skip2-pre') && skip2Rank != null && r === skip2Rank;
+        const utrHere = !skipHere && !skip2Here && (
+            cfg.utr
+            || (cfg.utrExonRank != null && parseInt(cfg.utrExonRank, 10) === r)
+        );
+        if (utrHere) {
+            st = 'background:rgba(56,189,248,0.14);border:1px solid rgba(125,211,252,0.55);';
+            tip = 'Exon ' + r + ' \u2014 5\u2032 UTR (non-coding)';
         }
-        if ((mode === 'skip2' || mode === 'skip2-pre') && skip2Rank != null && r === skip2Rank) {
+        if (skipHere) {
+            st = 'background:repeating-linear-gradient(135deg,rgba(244,63,94,0.22),rgba(244,63,94,0.22) 4px,rgba(20,20,30,0.4) 4px,rgba(20,20,30,0.4) 8px);border:1px dashed #f43f5e;opacity:0.85;';
+            tip = cfg.utrExonSkip
+                ? ('Exon ' + r + ' \u2014 5\u2032 UTR exon removed by this skip. The ATG exon stays.')
+                : ('Exon ' + r + ' \u2014 removed by whole-exon skip in this isoform');
+        }
+        if (skip2Here) {
             st = 'background:repeating-linear-gradient(135deg,rgba(251,191,36,0.22),rgba(251,191,36,0.22) 4px,rgba(20,20,30,0.4) 4px,rgba(20,20,30,0.4) 8px);border:1px dashed #fbbf24;';
             tip = 'Alternate whole-exon skip \u2014 exon ' + r + ' removed';
         }
@@ -110,10 +132,6 @@ function buildSpliceVizHtml(sv, opts) {
                 st = 'background:rgba(16,185,129,0.18);border:1px solid #34d399;';
                 tip = 'Anchor exon ' + r + ' (donor/acceptor gain junction)';
             }
-        }
-        if (cfg.utrExonRank != null && parseInt(cfg.utrExonRank, 10) === r) {
-            st = 'background:rgba(56,189,248,0.14);border:1px solid rgba(125,211,252,0.55);';
-            tip = 'Exon ' + r + ' \u2014 5\u2032 UTR (non-coding)';
         }
         if (mode === 'jun-pre' && target != null && r !== target) {
             st = 'background:rgba(100,116,139,0.12);border:1px solid rgba(148,163,184,0.3);opacity:0.92;';
@@ -270,12 +288,22 @@ function buildSpliceVizHtml(sv, opts) {
             const e = arr[i];
             const r = parseInt(e.rank, 10);
             const flexW = svExonFlexWeight(e, arr);
-            if (isMrna && sk != null && r === sk) continue;
+            const reinitFrom = cfg.reinitFromRank != null ? parseInt(cfg.reinitFromRank, 10) : null;
+            if (isMrna && reinitFrom != null && r < reinitFrom) continue;
+            if (isMrna && reinitFrom != null && r === reinitFrom) {
+                const len = parseInt(e.len_bp, 10);
+                const nt = parseInt(cfg.reinitNt, 10);
+                if (len > 0 && nt > 0) cfg.reinitFraction = nt / len;
+            }
+            if (isMrna && sk != null && r === sk && reinitFrom == null) continue;
             const es = svExonStyle(styleMode, r, {
                 targetRank: cfg.targetRank,
                 skipRank: skipRank,
                 skip2Rank: skip2Rank,
                 lenBp: e.len_bp,
+                utr: !!e.utr,
+                utrExonRank: cfg.utrExonRank,
+                utrExonSkip: cfg.utrExonSkip,
                 exonInternalCutRank: cfg.exonInternalCutRank,
                 exonInternalCutFraction: cfg.exonInternalCutFraction,
                 exonInternalCutSide: cfg.exonInternalCutSide,
@@ -376,6 +404,7 @@ function buildSpliceVizHtml(sv, opts) {
             isReference: true,
             startCodonExonRank: opts.startCodonExonRank,
             utrExonRank: opts.utrExonRank,
+            utrExonSkip: opts.utrExonSkip,
         };
         const pre = buildGeneOrMrnaTrack(exonArr, truncBefore || 0, truncAfter || 0, refCfg);
         let rows = '<div class="splice-track-row splice-reference-track-row"><span class="splice-track-tag">Gene</span>' + pre + '</div>';
@@ -969,6 +998,15 @@ function buildSpliceVizHtml(sv, opts) {
     } else if (jPri && sv.junction_row) {
         skipHeading = '<span style="color:#fca5a5">Parallel whole-exon\u2013skip</span> <span style="color:var(--sv-muted,#94a3b8);font-size:0.65rem;font-weight:500;">(baseline if canonical site fails)</span> \u2014 ' + exEm + ' removed';
     }
+    if (sv.utr_exon_skip) {
+        const metEx = sv.start_codon_exon_rank != null ? sv.start_codon_exon_rank : '?';
+        skipHeading = '<span style="color:#fca5a5">UTR exon skip</span> \u2014 ' + exEm + ' removed'
+            + ' <span style="color:var(--sv-muted,#94a3b8);font-size:0.65rem;font-weight:500;">(5\u2032 UTR; Met stays on E' + metEx + ')</span>';
+        if (sv.al_corroboration) {
+            skipHeading += ' <span style="color:#fde68a;font-size:0.65rem;font-weight:600;">also '
+                + T(String(sv.al_corroboration)) + ' \u2014 same product</span>';
+        }
+    }
     const skipRow = spliceMapSection(
         skipHeading,
         buildDualTrackIsoform(fp.exons, fp.trunc_before, fp.trunc_after, {
@@ -977,6 +1015,7 @@ function buildSpliceVizHtml(sv, opts) {
             skipRank: target,
             startCodonExonRank: sv.start_codon_exon_rank,
             utrExonRank: (sv.first_mrna_utr || sv.pre_atg_utr_pseudoexon) ? 1 : null,
+            utrExonSkip: sv.utr_exon_skip === true,
             ptcList: ptcTargetsFromLayer(pm.skip),
         }),
         ptcLocFromSv('skip_ptc_location_kind', 'skip_ptc_location_label', 'skip_ptc_location_detail', (pm.skip && pm.skip.hgvs_p) || '')
@@ -984,7 +1023,34 @@ function buildSpliceVizHtml(sv, opts) {
     );
 
     const skipPtcMapRow = buildPtcLocationMapRow(pm.skip, 'after whole-exon skip', fp.exons);
-    const primarySkipRow = suppressSkip ? '' : (skipRow + skipPtcMapRow);
+    const reinitMet = sv.next_met_reinitiation === true
+        && sv.next_met_exon_rank != null
+        && !isNaN(parseInt(sv.next_met_exon_rank, 10));
+    let primarySkipRow;
+    if (reinitMet) {
+        const metEx = parseInt(sv.next_met_exon_rank, 10);
+        const metAa = sv.next_met_aa != null ? String(sv.next_met_aa) : '';
+        const reinitHeading = '<span style="color:#fde68a">5\u2032 re-initiation</span> \u2014 next Met'
+            + (metAa ? ' aa ' + T(metAa) : '')
+            + ' in <em style="color:#fde68a">E' + metEx + '</em>'
+            + (sv.first_mrna_utr
+                ? ' <span style="color:var(--sv-muted,#94a3b8);font-size:0.65rem;font-weight:500;">(exon 1 is 5\u2032 UTR; mRNA starts at the next Met)</span>'
+                : ' <span style="color:var(--sv-muted,#94a3b8);font-size:0.65rem;font-weight:500;">(mRNA starts at the next Met)</span>');
+        const reinitMrna = buildGeneOrMrnaTrack(fp.exons, fp.trunc_before, fp.trunc_after, {
+            trackMode: 'mrna',
+            styleMode: 'ref-mrna',
+            reinitFromRank: metEx,
+            reinitNt: sv.next_met_nt_in_exon,
+            reinitAa: metAa,
+        });
+        primarySkipRow = spliceMapSection(
+            reinitHeading,
+            '<div class="splice-isoform-panel splice-track-scroll"><div class="splice-track-row"><span class="splice-track-tag">mRNA</span>' + reinitMrna + '</div></div>',
+            ''
+        );
+    } else {
+        primarySkipRow = suppressSkip ? '' : (skipRow + skipPtcMapRow);
+    }
 
     let skip2Row = '';
     if (secTarget != null && fs && fs.exons && fs.exons.length) {
@@ -1208,6 +1274,9 @@ function buildSpliceVizHtml(sv, opts) {
                     + (sv.first_mrna_utr
                         ? ' (coding starts in exon ' + sv.start_codon_exon_rank + '; exon 1 is 5\u2032 UTR). '
                         : '. ')
+                : '')
+            + (sv.next_met_reinitiation
+                ? '<strong style="color:#fde68a;">5\u2032 re-initiation mRNA</strong> starts at the next in-frame Met and shows that exon and the exons after it. A 5\u2032 UTR exon is not part of that mRNA. '
                 : '')
             + (showIsoforms
                 ? '(schematic; exon box width \u221d coding bp — same width in Pre-mRNA and mRNA rows). Each isoform shows a <strong>Pre-mRNA</strong> row (gene with introns) and an <strong>mRNA</strong> row (spliced product). '

@@ -315,7 +315,7 @@ def apply_acmg(parsed_data, splice_points=None, nmd_points=None):
                 "type": "pathogenic",
                 "weight": "very_strong",
             })
-        elif has_downstream_pathogenic:
+        elif has_downstream_pathogenic or parsed_data.get("auto_scrambled_pathogenic"):
             criteria.append({
                 "code": "PVS1",
                 "desc": (
@@ -432,17 +432,36 @@ def apply_acmg(parsed_data, splice_points=None, nmd_points=None):
                         "weight": "moderate",
                     })
         elif nmd_escape:
-            if "nonsense" in consequence and is_severe_loss(trunc_frac):
+            if is_severe_loss(trunc_frac) and (
+                "nonsense" in consequence or "frameshift" in consequence
+            ):
+                if "nonsense" in consequence and "frameshift" not in consequence:
+                    nmd_desc = (
+                        f"Escapes NMD, but stop codon truncates >10% of protein ({trunc_frac:.1%})"
+                    )
+                else:
+                    nmd_desc = (
+                        f"Escapes NMD, but the frameshift removes >10% of the protein ({trunc_frac:.1%})"
+                    )
                 criteria.append({
                     "code": "PVS1",
-                    "desc": f"Escapes NMD, but stop codon truncates >10% of protein ({trunc_frac:.1%})",
+                    "desc": nmd_desc,
                     "type": "pathogenic",
                     "weight": "very_strong",
                 })
-            elif has_downstream_pathogenic:
+            elif has_downstream_pathogenic or parsed_data.get("auto_scrambled_pathogenic"):
+                if parsed_data.get("auto_scrambled_pathogenic") and not has_downstream_pathogenic:
+                    nmd_desc = "Escapes NMD, but the scrambled C-terminus harbors P/LP evidence"
+                elif parsed_data.get("auto_scrambled_pathogenic"):
+                    nmd_desc = (
+                        "Escapes NMD, but the scrambled C-terminus and residues after "
+                        "the new stop harbor P/LP evidence"
+                    )
+                else:
+                    nmd_desc = "Escapes NMD, but has downstream P/LP evidence"
                 criteria.append({
                     "code": "PVS1",
-                    "desc": "Escapes NMD, but has downstream P/LP evidence",
+                    "desc": nmd_desc,
                     "type": "pathogenic",
                     "weight": "very_strong",
                 })
@@ -490,8 +509,8 @@ def apply_acmg(parsed_data, splice_points=None, nmd_points=None):
             if hgmd_pm5 and not clinvar_pm5:
                 shown = []
                 for row in hgmd_pm5[:3]:
-                    c_dot = str(row.get("hgvs_c") or "").strip()
-                    protein = str(row.get("hgvs_p") or "").strip()
+                    c_dot = str(row.get("display_hgvs_c") or row.get("hgvs_c") or "").strip()
+                    protein = str(row.get("display_hgvs_p") or row.get("hgvs_p") or "").strip()
                     shown.append(" / ".join(part for part in (c_dot, protein) if part))
                 pm5_desc = (
                     "Different missense at this residue is disease-causing in HGMD ("

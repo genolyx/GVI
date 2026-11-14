@@ -124,6 +124,86 @@ describe("VCF annotation detection", () => {
     });
   });
 
+  it("keeps a 2-base duplication HGVS off a different insertion at the same site", () => {
+    const vcf = [
+      "##fileformat=VCFv4.2",
+      VEP_HEADER,
+      "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE",
+      [
+        "1",
+        "145978340",
+        ".",
+        "C",
+        "CTT,CTTT",
+        "80",
+        "PASS",
+        "CSQ=TT|intron_variant|MODIFIER|POLR3GL|ENSG1|ENST00000369314|ENST00000369314.2:c.571-11_571-10dup||||YES|0.0002715|0.0002715|",
+        "GT:AD",
+        "1/2:0,31,77",
+      ].join("\t"),
+    ].join("\n");
+    const rows = parseVcf(vcf, "GRCh38");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      alternateAllele: "CTT",
+      gene: "POLR3GL",
+      hgvsC: "c.571-11_571-10dup",
+      populationAf: "0.0002715",
+    });
+  });
+
+  it("drops the VCF star allele and keeps the annotated one", () => {
+    const vcf = [
+      "##fileformat=VCFv4.2",
+      VEP_HEADER,
+      "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+      ["MT", "16189", ".", "T", "C,*", "80", "PASS", "CSQ=C|missense_variant|MODERATE|MT-ND6|ENSG1|ENST1|c.100T>C|p.Phe34Leu||YES|0.001|0.001|"].join(
+        "\t"
+      ),
+    ].join("\n");
+    const rows = parseVcf(vcf, "GRCh38");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ alternateAllele: "C", hgvsC: "c.100T>C" });
+  });
+
+  it("keeps each annotated allele on a multiallelic site", () => {
+    const vcf = [
+      "##fileformat=VCFv4.2",
+      VEP_HEADER,
+      "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+      [
+        "1",
+        "145978340",
+        ".",
+        "C",
+        "CTT,CTTT",
+        "80",
+        "PASS",
+        "CSQ=TT|intron_variant|MODIFIER|POLR3GL|ENSG1|ENST1|c.571-11_571-10dup||||YES|0.0002|0.0002|,TTT|intron_variant|MODIFIER|POLR3GL|ENSG1|ENST1|c.571-12_571-10dup||||YES|0.0001|0.0001|",
+      ].join("\t"),
+    ].join("\n");
+    const rows = parseVcf(vcf, "GRCh38");
+    expect(rows.map(row => [row.alternateAllele, row.hgvsC])).toEqual([
+      ["CTT", "c.571-11_571-10dup"],
+      ["CTTT", "c.571-12_571-10dup"],
+    ]);
+  });
+
+  it("keeps the only allele's HGVS when VEP reports a deletion as a dash", () => {
+    const vcf = [
+      "##fileformat=VCFv4.2",
+      VEP_HEADER,
+      "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+      ["1", "200", ".", "CA", "C", "80", "PASS", "CSQ=-|intron_variant|MODIFIER|UPF3B|ENSG1|ENST1|c.263+17_263+18del||||YES|0.01|0.01|"].join(
+        "\t"
+      ),
+    ].join("\n");
+    expect(parseVcf(vcf, "GRCh38")[0]).toMatchObject({
+      gene: "UPF3B",
+      hgvsC: "c.263+17_263+18del",
+    });
+  });
+
   it("keeps an Ensembl transcript when the record has no MANE RefSeq", () => {
     const vcf = [
       "##fileformat=VCFv4.2",

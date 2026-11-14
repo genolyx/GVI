@@ -422,6 +422,26 @@ def _restore_early_frameshift_dual_readout(parsed_data: MutableMapping[str, Any]
     sop = str(parsed_data.get("next_met_sop_line") or "").strip()
     if not sop:
         return
+    try:
+        frac = float(parsed_data.get("nmd_escape_truncation_fraction") or 0)
+    except (TypeError, ValueError):
+        frac = 0.0
+    if is_start_loss_reinit_viable(frac):
+        # <10% to the next Met is the 5′ call. Do not restore the exon-junction
+        # "predicted to trigger NMD" sentence over that call.
+        parsed_data["nmd_escape"] = True
+        basis_now = str(parsed_data.get("nmd_decision_basis") or "")
+        math = str(parsed_data.get("nmd_math") or "")
+        if "predicted to trigger NMD" in basis_now or not basis_now.strip():
+            parsed_data["nmd_decision_basis"] = sop
+        if "predicted to trigger NMD" in math or "N-terminal loss" not in math and "5′ re-initiation" not in math and "5' re-initiation" not in math:
+            tail = ""
+            marker = math.find("ClinVar P/LP")
+            if marker >= 0:
+                br = math.rfind("<br", 0, marker)
+                tail = math[br if br >= 0 else marker:]
+            parsed_data["nmd_math"] = f"{sop}{tail}".strip()
+        return
     basis = str(parsed_data.get("nmd_decision_basis") or "").strip()
     math = str(parsed_data.get("nmd_math") or "")
     has_sop = "N-terminal loss" in math or "next in-frame" in math.lower()

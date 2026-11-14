@@ -25,6 +25,39 @@ from vc_engine.truncation import (
 from vc_engine.uniprot import _skipped_exon_uniprot_report_line
 
 
+def _coding_aa_from_cdot(text):
+    """1-based amino acid where this transcript's c. starts. UTR and genomic labels return None."""
+    match = re.search(r"c\.(-?\d+)", str(text or ""), re.I)
+    if not match:
+        return None
+    try:
+        n = int(match.group(1))
+    except ValueError:
+        return None
+    if n < 1:
+        return None
+    return (n - 1) // 3 + 1
+
+
+def _hit_upstream_of_next_met(hit, next_met_aa):
+    """Keep a P/LP row only when its own c. starts before the next methionine.
+
+    A small protein coordinate from another transcript (c.853 stored as aa 2)
+    is not upstream of the next Met.
+    """
+    try:
+        limit = int(next_met_aa)
+    except (TypeError, ValueError):
+        return False
+    if limit <= 1 or not isinstance(hit, dict):
+        return False
+    aa = _coding_aa_from_cdot(hit.get("label") or hit.get("hgvs_c") or hit.get("c_dot_norm"))
+    if aa is None or aa >= limit:
+        return False
+    hit["position"] = aa
+    return True
+
+
 def _downstream_plp_anchor_aa(parsed_data):
     """
     Amino-acid index for 3′ P/LP region scans (NMD-escape protocol).
@@ -93,14 +126,19 @@ def _needs_downstream_clinvar_plp(parsed_data):
     """
     Whether to scan ClinVar for P/LP strictly 3′ of the PTC anchor.
 
-    Covers protein extensions (stop past the native terminus; the <10% / ≥10%
-    threshold is for C-terminal loss only) and structural NMD escape
-    (last-exon / penultimate <50 nt) where a C-terminal segment is still lost
-    (e.g. MC4R c.771C>A, p.C257*).
-    Exon-internal out-of-frame cryptic splice uses this scan too: the product
-    is a frameshift, not a skipped exon.
+    Covers a short protein extension, and structural NMD escape (last-exon /
+    penultimate <50 nt) only when the removed tail is within the <10% rule.
+    A last-exon PTC that removes more than 10% (MECP2 c.108_111del, ~75%)
+    does not scan: the percent itself is the evidence, and the catalogue
+    would list P/LP across most of the protein.
+    Exon-internal out-of-frame cryptic splice uses this scan too, on the
+    same <10% limit. The product is a frameshift, not a skipped exon.
     """
     if not parsed_data:
+        return False
+    # Junction partial-exon deletion evidence is the deleted coding span, not
+    # every P/LP 3′ of a stop that already sits past the native CDS.
+    if parsed_data.get("junction_partial_exon_primary"):
         return False
     # Early PTC on the next-Met pathway uses the upstream scan, not 3′ NMD-escape.
     if parsed_data.get("met_reinitiation"):
@@ -120,18 +158,101 @@ def _needs_downstream_clinvar_plp(parsed_data):
     is_nmd_escape_downstream = (
         is_core_nmd_csq
         and bool(parsed_data.get("nmd_escape"))
-        and trunc_frac >= 0.0
+        and is_marginal_loss(trunc_frac)
     )
     is_splice_oof_escape = (
         bool(parsed_data.get("is_splice_frameshift"))
         and bool(parsed_data.get("nmd_escape"))
-        and trunc_frac > 0
+        and is_marginal_loss(trunc_frac)
         and (
             "splice" in csq
             or _partial_exon_internal_frameshift(parsed_data)
         )
     )
     return bool(is_protein_extension or is_nmd_escape_downstream or is_splice_oof_escape)
+
+
+def _scrambled_region_bounds(parsed_data):
+    """Inclusive residues in a new reading frame before the novel stop.
+
+    Last-exon frameshift: lo = onset + 1, hi = novel stop − 1 (SGSH 362→500
+    is aa 363–499). Nonsense, and any PTC with no residues between onset and
+    stop, returns (0, 0).
+    """
+    if not parsed_data:
+        return (0, 0)
+    csq = str(parsed_data.get("consequence") or "")
+    if csq == "nonsense" and not parsed_data.get("is_splice_frameshift"):
+        return (0, 0)
+    try:
+        onset = int(parsed_data.get("protein_start") or 0)
+    except (TypeError, ValueError):
+        onset = 0
+    stop = resolved_ptc_stop_aa(parsed_data)
+    if onset <= 0 or stop <= onset:
+        return (0, 0)
+    lo = onset + 1
+    hi = stop - 1
+    if lo <= 0 or hi < lo:
+        return (0, 0)
+    return (lo, hi)
+
+
+def _needs_scrambled_region_plp(parsed_data):
+    """Last-exon / NMD-escape gate, and a real scramble interval (not nonsense)."""
+    if not _needs_downstream_clinvar_plp(parsed_data):
+        return False
+    lo, hi = _scrambled_region_bounds(parsed_data)
+    return lo > 0 and hi >= lo
+
+
+def _dedupe_region_plp_hits(hits):
+    seen = set()
+    out = []
+    for hit in hits or []:
+        if not isinstance(hit, dict):
+            continue
+        vid = str(hit.get("clinvar_vid") or "").strip()
+        cnorm = str(hit.get("c_dot_norm") or "").strip().lower()
+        key = ("vid", vid) if vid else (("c", cnorm) if cnorm else ("label", str(hit.get("label") or "")))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(hit)
+    return out
+
+
+def _finalize_scrambled_plp_scan_metadata(parsed_data, effective_gene=None):
+    """After the scramble-interval scan: flags, list link, and the nmd_math count."""
+    if not _needs_scrambled_region_plp(parsed_data):
+        return
+    lo, hi = _scrambled_region_bounds(parsed_data)
+    if lo <= 0 or hi < lo:
+        return
+    parsed_data["scrambled_aa_lo"] = lo
+    parsed_data["scrambled_aa_hi"] = hi
+    parsed_data["scrambled_plp_scan_performed"] = True
+    hits = _dedupe_region_plp_hits(parsed_data.get("scrambled_pathogenic_hits") or [])
+    hits.sort(key=lambda row: (int(row.get("position") or 0), str(row.get("source") or "")))
+    parsed_data["scrambled_pathogenic_hits"] = hits
+    parsed_data["scrambled_pathogenic_hit_count"] = len(hits)
+    parsed_data["auto_scrambled_pathogenic"] = bool(hits)
+    gene = (effective_gene or parsed_data.get("gene_symbol") or parsed_data.get("gene") or "").strip()
+    if hits:
+        list_url = _plp_region_clinvar_list_url(hits, gene=gene)
+        if list_url:
+            parsed_data["scrambled_pathogenic_clinvar_list_link"] = list_url
+    ptc = resolved_ptc_stop_aa(parsed_data) or (hi + 1)
+    if hits:
+        note = (
+            f"Scrambled C-terminus aa {lo}–{hi} (before novel stop {ptc}): "
+            f"{len(hits)} ClinVar/HGMD P/LP"
+        )
+    else:
+        note = f"Scrambled C-terminus aa {lo}–{hi} (before novel stop {ptc}): none"
+    existing = str(parsed_data.get("nmd_math") or "")
+    if note not in existing:
+        parsed_data["nmd_math"] = f"{existing.rstrip()} {note}".strip()
 
 
 def _finalize_plp_region_links(parsed_data, effective_gene=None):
@@ -227,6 +348,106 @@ def _finalize_downstream_plp_scan_metadata(parsed_data, effective_gene=None):
         zero_note = f" No matched ClinVar P/LP variants downstream of aa {anchor}."
         if zero_note.strip() not in str(parsed_data.get("nmd_math") or ""):
             parsed_data["nmd_math"] = f"{(parsed_data.get('nmd_math') or '').rstrip()}{zero_note}"
+
+
+def _inframe_deleted_aa_bounds(parsed_data):
+    """Inclusive residue span removed by a coding in-frame deletion. None when nothing is removed."""
+    info = (parsed_data or {}).get("inframe_coding_outcome") or {}
+    if not isinstance(info, dict):
+        return None
+    try:
+        removed = int(info.get("del_aa_count") or 0)
+        start = int(info.get("start_pos") or 0)
+        end = int(info.get("end_pos") or start)
+    except (TypeError, ValueError):
+        return None
+    if removed < 1 or start < 1:
+        return None
+    lo, hi = (start, end) if end >= start else (end, start)
+    if hi < 1:
+        return None
+    return lo, hi
+
+
+def _finalize_inframe_deleted_plp_links(parsed_data, effective_gene=None):
+    """
+    Matched-only ClinVar list when hits exist. A completed empty scan clears the
+    soft MyVariant overlap flag and keeps a region search URL.
+    """
+    hits = parsed_data.get("inframe_deleted_pathogenic_hits") or []
+    bounds = _inframe_deleted_aa_bounds(parsed_data)
+    if bounds:
+        parsed_data["inframe_deleted_aa_range"] = [bounds[0], bounds[1]]
+    if hits:
+        cv_hits = [h for h in hits if str(h.get("source") or "clinvar").lower() != "hgmd"]
+        parsed_data["inframe_deleted_pathogenic_hit_count"] = len(hits)
+        parsed_data["inframe_deleted_pathogenic_clinvar_count"] = len(cv_hits)
+        list_url = _clinvar_multi_vid_search_url(
+            [str(h.get("clinvar_vid") or "").strip() for h in cv_hits]
+        )
+        if list_url:
+            parsed_data["inframe_deleted_pathogenic_clinvar_list_link"] = list_url
+        rep = cv_hits[0] if cv_hits else hits[0]
+        parsed_data["inframe_deleted_pathogenic_string"] = rep.get("label") or ""
+        parsed_data["inframe_deleted_pathogenic_vid"] = rep.get("clinvar_vid") or ""
+        parsed_data["inframe_overlap_pathogenic"] = True
+        return
+    parsed_data["inframe_deleted_pathogenic_hit_count"] = 0
+    parsed_data["inframe_deleted_pathogenic_clinvar_count"] = 0
+    if parsed_data.get("inframe_deleted_plp_checked"):
+        parsed_data["inframe_overlap_pathogenic"] = False
+    if parsed_data.get("inframe_deleted_pathogenic_clinvar_search_link"):
+        return
+    coords = parsed_data.get("inframe_deleted_coords") or {}
+    from vc_engine.clinvar import _clinvar_gene_plp_search_url, _clinvar_region_plp_search_url
+
+    search = ""
+    if coords.get("chr") and coords.get("start") and coords.get("end"):
+        search = _clinvar_region_plp_search_url(coords.get("chr"), coords.get("start"), coords.get("end"))
+    if not search:
+        gene = (effective_gene or parsed_data.get("gene_symbol") or parsed_data.get("gene") or "").strip()
+        search = _clinvar_gene_plp_search_url(gene)
+    if search:
+        parsed_data["inframe_deleted_pathogenic_clinvar_search_link"] = search
+
+
+def _inframe_deleted_plp_hits_markup(parsed_data):
+    """Clinical-context HTML for P/LP alleles inside a coding in-frame deletion."""
+    bounds = _inframe_deleted_aa_bounds(parsed_data)
+    aa_lbl = ""
+    if bounds:
+        lo, hi = bounds
+        aa_lbl = f"aa {lo}" if lo == hi else f"aa {lo}–{hi}"
+    hits = parsed_data.get("inframe_deleted_pathogenic_hits") or []
+    if hits:
+        parts = [_plp_region_hit_item_html(h) for h in hits]
+        has_hgmd = any(str(h.get("source") or "").lower() == "hgmd" for h in hits)
+        label = (
+            "ClinVar / HGMD P/LP variants inside the deleted region"
+            if has_hgmd
+            else "ClinVar P/LP variants inside the deleted region"
+        )
+        range_txt = f" ({aa_lbl})" if aa_lbl else ""
+        list_url = parsed_data.get("inframe_deleted_pathogenic_clinvar_list_link") or ""
+        head = (
+            f"<b>In-frame del/indel with P/LP inside</b> the deleted region{range_txt}. "
+            f'<span style="font-weight:600;">{label}</span>'
+        )
+        head += _plp_region_matched_clinvar_link_html(hits, list_url)
+        return head + ": " + "; ".join(parts) + "."
+    if not parsed_data.get("inframe_deleted_plp_checked"):
+        return ""
+    where = f" ({aa_lbl})" if aa_lbl else ""
+    sentence = (
+        f"No ClinVar/HGMD P/LP alleles found inside the deleted region{where}."
+    )
+    link = parsed_data.get("inframe_deleted_pathogenic_clinvar_search_link") or ""
+    if link:
+        sentence += (
+            f' <a href="{html.escape(link, quote=True)}" target="_blank" '
+            f'style="color:#5eead4;text-decoration:underline;">Search ClinVar region</a>'
+        )
+    return sentence
 
 
 def _finalize_skipped_exon_plp_links(parsed_data):
@@ -713,11 +934,16 @@ def _plp_region_hit_item_html(h):
     """
     One semicolon-delimited hit for upstream/downstream P/LP lists.
     ClinVar: HGVS/classification as plain text plus gold [VID: nnn] link (alternate-allele UI).
-    HGMD: HGVS stays linked to HGMD gene search when a URL is present.
+    HGMD: name and tag only. The public HGMD site does not resolve these URLs.
     """
     src = str(h.get("source") or "clinvar").lower()
     lab = html.escape(str(h.get("label") or ""))
+    mech = str(h.get("mechanism_badge") or "").strip()
+    if mech:
+        lab += f' <span style="color:#fcd34d;font-weight:600;">{html.escape(mech)}</span>'
     lk = str(h.get("link") or "").strip()
+    if "hgmd.cf.ac.uk" in lk.lower():
+        lk = ""
     badge = (
         ' <span style="color:#94a3b8;font-size:0.85em;">(HGMD)</span>'
         if src == "hgmd"
@@ -725,10 +951,6 @@ def _plp_region_hit_item_html(h):
     )
     papers = _pmid_links_html(h.get("pmids"))
     if src == "hgmd":
-        if lk:
-            return (
-                f'<a href="{html.escape(lk, quote=True)}" target="_blank" rel="noopener noreferrer">{lab}</a>{badge}{papers}'
-            )
         return lab + badge + papers
     vid = str(h.get("clinvar_vid") or "").strip()
     vid_html = ""
@@ -884,6 +1106,47 @@ def _downstream_plp_hits_markup(parsed_data, variant_aa_pos=None):
         or _plp_region_clinvar_list_url(dh, gene=gene)
     )
     head += _plp_region_matched_clinvar_link_html(dh, list_url)
+    return head + "; ".join(parts) + "."
+
+
+def _scrambled_plp_hits_markup(parsed_data):
+    """HTML fragment: P/LP inside the scrambled C-terminus (empty if none)."""
+    hits = parsed_data.get("scrambled_pathogenic_hits") or []
+    if not hits:
+        return ""
+    parts = []
+    has_hgmd = False
+    has_cv = False
+    for hit in hits:
+        src = str(hit.get("source") or "clinvar").lower()
+        if src == "hgmd":
+            has_hgmd = True
+        else:
+            has_cv = True
+        parts.append(_plp_region_hit_item_html(hit))
+    if not parts:
+        return ""
+    try:
+        lo = int(parsed_data.get("scrambled_aa_lo") or 0)
+        hi = int(parsed_data.get("scrambled_aa_hi") or 0)
+    except (TypeError, ValueError):
+        lo, hi = 0, 0
+    span = f" (aa {lo}–{hi})" if lo > 0 and hi >= lo else ""
+    if has_cv and has_hgmd:
+        title = "ClinVar P/LP and HGMD catalogue variants in the scrambled C-terminus"
+    elif has_hgmd:
+        title = "HGMD catalogue variants in the scrambled C-terminus"
+    else:
+        title = "ClinVar P/LP variants in the scrambled C-terminus"
+    head = (
+        f'<br><br><span style="font-weight:600;color:#cbd5e1;">{title}{span}</span>: '
+    )
+    gene = (parsed_data.get("gene_symbol") or parsed_data.get("gene") or "").strip()
+    list_url = (
+        parsed_data.get("scrambled_pathogenic_clinvar_list_link")
+        or _plp_region_clinvar_list_url(hits, gene=gene)
+    )
+    head += _plp_region_matched_clinvar_link_html(hits, list_url)
     return head + "; ".join(parts) + "."
 
 

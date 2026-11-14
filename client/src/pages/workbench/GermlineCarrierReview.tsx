@@ -1,4 +1,5 @@
 import { OmimFactCells, type OmimFact } from "@/components/OmimFacts";
+import { CasePriorityPanel } from "./CasePriorityPanel";
 import { TableWidthToggle, tableFrameClass, tableWidthClass, type TableWidthMode } from "@/components/TableWidthToggle";
 import { AnalysisLogDialog } from "./AnalysisLogDialog";
 import { clinvarRecordUrl, clinvarShortLabels } from "@/lib/clinvarLabel";
@@ -87,7 +88,7 @@ const CLASS_OPTIONS = [
   "Benign",
 ] as const;
 
-const TABS = ["Variants", "ClinVar filtered", "Secondary findings", "PGx", "Review Case", "Gene database"] as const;
+const TABS = ["Variants", "Priority", "ClinVar filtered", "Secondary findings", "PGx", "Review Case", "Gene database"] as const;
 
 function ClinVarChips({ significance, href }: { significance: string; href: string | null }) {
   const chips = clinvarShortLabels(significance).map(label => (
@@ -149,6 +150,10 @@ function clippedHgvs(value: string | null | undefined) {
   );
 }
 
+function priorityKey(gene: string | null, hgvsC: string | null, hgvsP: string | null): string {
+  return `${(gene || "").trim().toUpperCase()}|${(hgvsC || "").trim()}|${(hgvsP || "").trim()}`;
+}
+
 function formatAf(value: string | null) {
   if (!value) return "—";
   const number = Number(value);
@@ -169,6 +174,7 @@ type VariantSortKey =
   | "zygosity"
   | "depth"
   | "af"
+  | "priority"
   | "clinvar"
   | "acmg"
   | "institutional";
@@ -176,8 +182,10 @@ type VariantSortKey =
 function variantSortValue(
   row: CarrierVariantRow,
   key: VariantSortKey,
-  runStatus: string | undefined
+  runStatus: string | undefined,
+  priorityScore: number | null
 ): string | number | null {
+  if (key === "priority") return priorityScore;
   if (key === "gene") return row.gene || "";
   if (key === "hgvs") return codingHgvs(row.hgvsC) || "";
   if (key === "hgvsp") return row.hgvsP || "";
@@ -262,6 +270,15 @@ export function GermlineCarrierReview({
   secondaryFindingsConsent: boolean;
 }) {
   const utils = trpc.useUtils();
+  const priority = trpc.cases.priority.useQuery({ organizationId, caseId });
+  const priorityByVariant = new Map(
+    (priority.data?.variantScores ?? []).map(item => [
+      priorityKey(item.gene, item.hgvsC, item.hgvsP),
+      item,
+    ])
+  );
+  const scoreFor = (row: CarrierVariantRow) =>
+    priorityByVariant.get(priorityKey(row.gene, row.hgvsC, row.hgvsP)) ?? null;
   const review = trpc.germlineReview.get.useQuery({ organizationId, caseId });
   const classifier = trpc.curation.list.useQuery(
     { organizationId, caseId, limit: 200 },
@@ -496,8 +513,8 @@ export function GermlineCarrierReview({
   const sortedListed = sort
     ? [...listed].sort((left, right) =>
         compareSortValues(
-          variantSortValue(left, sort.key, runByVariant.get(left.id)),
-          variantSortValue(right, sort.key, runByVariant.get(right.id)),
+          variantSortValue(left, sort.key, runByVariant.get(left.id), scoreFor(left)?.score ?? null),
+          variantSortValue(right, sort.key, runByVariant.get(right.id), scoreFor(right)?.score ?? null),
           sort.direction
         )
       )
@@ -794,6 +811,7 @@ export function GermlineCarrierReview({
                   {(
                     [
                       ["gene", "Gene"],
+                      ["priority", "Score"],
                       ["hgvs", "HGVSc"],
                       ["hgvsp", "HGVSp"],
                       ["transcript", "Transcript (NM)"],
@@ -824,7 +842,7 @@ export function GermlineCarrierReview({
               <tbody>
                 {loading ? (
                   <tr>
-                    <td colSpan={16} className="px-3 py-6 text-muted-foreground">
+                    <td colSpan={17} className="px-3 py-6 text-muted-foreground">
                       Loading variants…
                     </td>
                   </tr>
@@ -833,7 +851,7 @@ export function GermlineCarrierReview({
                     <tr
                       key={row.id}
                       className={cn(
-                        "border-t border-border/60",
+                        "border-t border-border/60 align-top",
                         selected.has(row.id) && "[&>td]:bg-sky-400/20"
                       )}
                     >
@@ -851,16 +869,28 @@ export function GermlineCarrierReview({
                         />
                       </td>
                       <td className="px-3 py-2">{row.gene || "—"}</td>
+                      <td
+                        className="px-3 py-2 font-medium tabular-nums"
+                        title={
+                          scoreFor(row)
+                            ? `Highest priority for this variant, on ${scoreFor(row)?.disease || scoreFor(row)?.diseaseId || "its top disease"}`
+                            : "No priority score for this variant"
+                        }
+                      >
+                        {priority.isLoading ? "…" : scoreFor(row)?.score ?? "—"}
+                      </td>
                       <td className="px-3 py-2">{clippedHgvs(codingHgvs(row.hgvsC))}</td>
                       <td className="px-3 py-2">{clippedHgvs(row.hgvsP)}</td>
                       <td className="px-3 py-2" title={row.transcript || undefined}>
                         {displayTranscript(row.transcript) || "—"}
                       </td>
                       <OmimFactCells items={row.omim} className="px-3 py-2" />
-                      <td className="max-w-[14rem] px-3 py-2">
-                        <EffectLabel value={row.consequence} className="block" />
+                      <td className="px-3 py-2">
+                        <div className="w-[14rem] max-w-full whitespace-normal [overflow-wrap:anywhere]">
+                          <EffectLabel value={row.consequence} className="block" />
+                        </div>
                       </td>
-                      <td className="px-3 py-2" title={zygosityLabel(row.zygosity, row.readDepth, row.alternateDepth).title}>
+                      <td className="whitespace-nowrap px-3 py-2" title={zygosityLabel(row.zygosity, row.readDepth, row.alternateDepth).title}>
                         {zygosityLabel(row.zygosity, row.readDepth, row.alternateDepth).label}
                       </td>
                       <td className="px-3 py-2 whitespace-nowrap" title={alleleDepth(row).title}>
@@ -947,7 +977,7 @@ export function GermlineCarrierReview({
                   ))
                 ) : (
                   <tr>
-                    <td colSpan={16} className="px-3 py-6 text-muted-foreground">
+                    <td colSpan={17} className="px-3 py-6 text-muted-foreground">
                       {secondary
                         ? "None of the stored variants are on the ACMG SF v3.2 list."
                         : showingHeld
@@ -961,6 +991,10 @@ export function GermlineCarrierReview({
           </div>
         </div>
         )
+      ) : null}
+
+      {tab === "Priority" ? (
+        <CasePriorityPanel organizationId={organizationId} caseId={caseId} />
       ) : null}
 
       {tab === "PGx" ? (

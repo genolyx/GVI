@@ -392,6 +392,7 @@ from vc_engine.hgmd import (
     _hgmd_cell_pubmed_ids,
     _hgmd_column_carries_pubmed_ids,
     _hgmd_row_pubmed_ids,
+    _hgmd_gene_symbols_for_index,
     _hgmd_lookup_keys,
     _hgmd_ordered_candidate_keys,
     _hgmd_gene_mutation_url,
@@ -514,7 +515,6 @@ if os.path.exists(hgmd_path):
     try:
         hgmd_df = pd.read_excel(hgmd_path, engine='openpyxl')
         for _, row in hgmd_df.dropna(subset=['gene', 'hgvs']).iterrows():
-            gene_upper = str(row['gene']).strip().upper()
             pmids_union = _hgmd_row_pubmed_ids(row)
             tag = str(row.get('tag', 'DM')).strip()
             disease = str(row.get('disease', 'Unknown Phenotype')).strip()
@@ -523,29 +523,31 @@ if os.path.exists(hgmd_path):
             banner = f"HGMD: Yes - {tag} - {disease}{pmid_str}"
             hgvs_c_cell = str(row['hgvs']).strip()
             positions = _hgmd_row_protein_positions(row)
-            if positions:
-                GLOBAL_HGMD_POSITIONAL_ENTRIES.append(
-                    {
-                        "gene": gene_upper,
-                        "hgvs_c": hgvs_c_cell,
-                        "c_dot_norm": _norm_c_dot_for_upstream_dedupe(hgvs_c_cell),
-                        "tag": tag or "DM",
-                        "positions": positions,
-                        "pmids": list(pmids_union),
-                    }
+            index_genes = _hgmd_gene_symbols_for_index(row['gene'], row.get('genename', ''))
+            for index_gene in index_genes:
+                if positions:
+                    GLOBAL_HGMD_POSITIONAL_ENTRIES.append(
+                        {
+                            "gene": index_gene,
+                            "hgvs_c": hgvs_c_cell,
+                            "c_dot_norm": _norm_c_dot_for_upstream_dedupe(hgvs_c_cell),
+                            "tag": tag or "DM",
+                            "positions": positions,
+                            "pmids": list(pmids_union),
+                        }
+                    )
+                record_hgmd_allele(
+                    index_gene,
+                    hgvs_c_cell,
+                    positions,
+                    tag,
+                    disease,
+                    pmids_union,
+                    amino=row.get("amino", ""),
                 )
-            record_hgmd_allele(
-                gene_upper,
-                hgvs_c_cell,
-                positions,
-                tag,
-                disease,
-                pmids_union,
-                amino=row.get("amino", ""),
-            )
-            for key in _hgmd_lookup_keys(gene_upper, hgvs_c_cell):
-                GLOBAL_HGMD[key] = banner
-                GLOBAL_HGMD_PMIDS[key] = list(pmids_union)
+                for key in _hgmd_lookup_keys(index_gene, hgvs_c_cell):
+                    GLOBAL_HGMD[key] = banner
+                    GLOBAL_HGMD_PMIDS[key] = list(pmids_union)
         print(f"Mounted {len(GLOBAL_HGMD)} standalone HGMD evaluations.")
     except Exception as e:
         print(f"Failed to compile proprietary HGMD dictionary natively: {e}")

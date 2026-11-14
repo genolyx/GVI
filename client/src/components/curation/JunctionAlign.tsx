@@ -245,10 +245,19 @@ function isPremrna(track: JunctionTrack): boolean {
   return track.kind === "premrna";
 }
 
+function glyAnchorsInView(payload: JunctionAlignPayload): number | null {
+  const reference = (payload.tracks || []).find(track => track.id === "protein_ref");
+  const bases = reference?.bases || [];
+  if (!bases.length) return null;
+  return bases.filter(base => base.triplet_role === "Gly").length;
+}
+
 function CollagenBanner({
   stats,
+  repeatsInView,
 }: {
   stats: NonNullable<JunctionAlignPayload["collagen_gly_xy"]>;
+  repeatsInView: number;
 }) {
   const repeats = Number(stats.block_repeat_count) || 0;
   let main = stats.motif_summary || "";
@@ -279,8 +288,8 @@ function CollagenBanner({
     <div className="mb-2 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2">
       <p className="text-[10px] leading-4 text-sky-900">
         <span className="font-semibold text-sky-700">Collagen motif:</span> {main}
-        {Number(stats.window_repeat_count) > 0
-          ? ` · ${stats.window_repeat_count} native Gly-X-Y repeat${Number(stats.window_repeat_count) === 1 ? "" : "s"} in the map window`
+        {repeatsInView > 0
+          ? ` · ${repeatsInView} native Gly-X-Y repeat${repeatsInView === 1 ? "" : "s"} in the map window`
           : ""}
         {stats.variant_triplet ? ` · reference triplet ${stats.variant_triplet}` : ""}
         {stats.reference_aa && stats.mutant_aa
@@ -295,7 +304,19 @@ function CollagenBanner({
 export function JunctionAlign({ payload }: { payload: JunctionAlignPayload }) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const tracks = payload.tracks || [];
+  const repeatsInView = glyAnchorsInView(payload);
+  const windowRepeats = repeatsInView == null ? Number(payload.collagen_gly_xy?.window_repeat_count) || 0 : repeatsInView;
+  const tracks = (payload.tracks || []).map(track =>
+    track.summary
+      ? {
+          ...track,
+          summary: track.summary.replace(
+            /\d+ native repeat\(s\) in map window/,
+            `${windowRepeats} native repeat(s) in map window`,
+          ),
+        }
+      : track,
+  );
   const premrna = tracks.filter(isPremrna);
   const products = tracks.filter(track => !isPremrna(track));
   const reference = tracks.find(track => track.id === "reference");
@@ -319,6 +340,8 @@ export function JunctionAlign({ payload }: { payload: JunctionAlignPayload }) {
 
   if (payload.eligible === false) return null;
 
+  const subtitle = (payload.subtitle || "").replace(/\d+ in map window/, `${windowRepeats} in map window`);
+
   return (
     <div className="space-y-2">
       <div>
@@ -326,12 +349,14 @@ export function JunctionAlign({ payload }: { payload: JunctionAlignPayload }) {
           {payload.title || "Junction sequence alignment"}
         </p>
         <p className="mt-0.5 text-[9px] leading-4 text-muted-foreground">
-          {payload.subtitle ||
+          {subtitle ||
             `${payload.anchor_hgvs || ""}${payload.downstream_exon ? ` · junction exon ${payload.downstream_exon}` : ""} · mRNA/cDNA sense (T, A, C, G); red underline marks the variant span; Ter is the 3-nt stop when in view.`}
         </p>
       </div>
 
-      {payload.collagen_gly_xy ? <CollagenBanner stats={payload.collagen_gly_xy} /> : null}
+      {payload.collagen_gly_xy ? (
+        <CollagenBanner stats={payload.collagen_gly_xy} repeatsInView={windowRepeats} />
+      ) : null}
 
       {payload.deep_map ? (
         <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2">

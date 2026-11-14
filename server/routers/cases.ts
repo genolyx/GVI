@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, asc, count, desc, eq, inArray, isNull, like, or } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
 import type { Request } from "express";
 import { createHash, randomUUID } from "node:crypto";
 import { gunzipSync } from "node:zlib";
@@ -19,6 +19,7 @@ import {
   somaticPanelVersions,
   somaticTumorTypes,
   variants,
+  interpretations,
 } from "../../drizzle/schema";
 import { protectedProcedure, router } from "../_core/trpc";
 import { writeAuditEvent } from "../domain/audit";
@@ -51,6 +52,7 @@ import {
 } from "../domain/vepAnnotate";
 import { ingestFailureMessage, variantReingestSet, variantReingestTarget } from "../domain/vcfIngest";
 import { hpoGeneGroupsForText, loadHpoIndex, searchHpoTerms } from "../domain/hpoGenes";
+import { rankStoredCase } from "../domain/prioritization/rankCase";
 import { resolveGermlineScope } from "../domain/geneScope";
 import {
   selectVcfRecords,
@@ -2492,6 +2494,79 @@ export const casesRouter = router({
         req: ctx.req,
       });
       return { ok: true };
+    }),
+
+  priority: protectedProcedure
+    .input(
+      z.object({
+        organizationId: z.number().int().positive(),
+        caseId: z.number().int().positive(),
+      })
+    )
+    .query(async ({ ctx, input }) => {
+      await requireOrganizationPermission(
+        ctx.user.id,
+        input.organizationId,
+        "case:read"
+      );
+      const clinicalCase = await requireCase(input.organizationId, input.caseId);
+      const db = await requireDb();
+      const rows = await db
+        .select({
+          gene: variants.gene,
+          hgvsC: variants.hgvsC,
+          hgvsP: variants.hgvsP,
+          consequence: variants.consequence,
+          zygosity: variants.zygosity,
+          populationAf: variants.populationAf,
+          clinvarSignificance: variants.clinvarSignificance,
+          chromosome: variants.chromosome,
+          classification: interpretations.germlineClassification,
+        })
+        .from(variants)
+        .leftJoin(
+          interpretations,
+          and(
+            eq(interpretations.variantId, variants.id),
+            eq(interpretations.organizationId, variants.organizationId),
+            sql`${interpretations.id} = (
+              select i.id from interpretations i
+              where i."variantId" = ${variants.id}
+                and i."organizationId" = ${variants.organizationId}
+              order by i.version desc, i.id desc
+              limit 1
+            )`
+          )
+        )
+        .where(
+          and(
+            eq(variants.organizationId, input.organizationId),
+            eq(variants.caseId, input.caseId)
+          )
+        )
+        .orderBy(variants.id)
+        .limit(20_001);
+      try {
+        return await rankStoredCase({
+          phenotypeText: clinicalCase.phenotypeText,
+          variants: rows.map(row => ({
+            gene: row.gene || "",
+            hgvsC: row.hgvsC,
+            hgvsP: row.hgvsP,
+            consequence: row.consequence,
+            zygosity: row.zygosity,
+            populationAf: row.populationAf,
+            clinvarSignificance: row.clinvarSignificance,
+            chromosome: row.chromosome,
+            classification: row.classification,
+          })),
+        });
+      } catch (error) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: error instanceof Error ? error.message : "This case could not be ranked.",
+        });
+      }
     }),
 
   timeline: protectedProcedure

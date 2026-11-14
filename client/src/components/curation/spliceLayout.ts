@@ -187,10 +187,14 @@ export function solveWidths(cells: WidthSpec[], scale: number): number[] {
   );
 }
 
-function exonState(rank: number, options: BuildCellsOptions): ExonState {
-  if (options.utrRank !== null && rank === options.utrRank) return "utr";
+function exonState(
+  rank: number,
+  options: BuildCellsOptions,
+  exon?: { utr?: boolean | null },
+): ExonState {
   if (options.skipRank !== null && rank === options.skipRank) return "skipped";
   if (options.skipAltRank !== null && rank === options.skipAltRank) return "skipped_alt";
+  if (exon?.utr === true || (options.utrRank !== null && rank === options.utrRank)) return "utr";
   if (options.anchorRank !== null && rank === options.anchorRank) return "anchor";
   if (options.fadeAfterRank !== null && rank > options.fadeAfterRank) return "faded";
   if (options.dimNonAnchor) return "dimmed";
@@ -240,7 +244,7 @@ function trackSpecs(options: BuildCellsOptions): CellSpec[] {
         kind: "exon",
         rank,
         lenBp: exon.len_bp ?? null,
-        state: exonState(rank, options),
+        state: exonState(rank, options, exon),
         x,
         width,
         variantFraction: showVariantTick ? clampFraction(vm?.fraction_in_exon) : null,
@@ -382,6 +386,17 @@ export function focusWindow(
 export function skipHeading(sv: SpliceViz): { text: string; tone: HeadingTone }[] {
   const target = sv.target_rank ?? null;
   const exon = `E${target ?? "?"}`;
+  if (sv.utr_exon_skip === true) {
+    const met = sv.start_codon_exon_rank ?? "?";
+    const parts: { text: string; tone: HeadingTone }[] = [
+      { text: "UTR exon skip", tone: "loss" },
+      { text: `— ${exon} removed (5′ UTR; Met stays on E${met})`, tone: "muted" },
+    ];
+    if (sv.al_corroboration) {
+      parts.push({ text: `also ${sv.al_corroboration} — same product`, tone: "alt" });
+    }
+    return parts;
+  }
   const lossFirst =
     sv.spliceai_loss_delta_exceeds_gain === true && sv.spliceai_gain_delta_exceeds_loss !== true;
   const gainFirst =

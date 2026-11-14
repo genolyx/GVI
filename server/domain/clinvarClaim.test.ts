@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CurationDocument } from "../../shared/curation/document";
-import { clinvarAlleleSearchUrl, complementAllele, replaceThisVariantSignificance, withoutUnmatchedClinvar } from "./clinvarClaim";
+import { clinvarAlleleSearchUrl, clinvarClaimAlleles, complementAllele, replaceThisVariantSignificance, withoutUnmatchedClinvar } from "./clinvarClaim";
 
 function document(): CurationDocument {
   return {
@@ -86,6 +86,19 @@ describe("saved ClinVar claims", () => {
     expect(replaceThisVariantSignificance(plain, "1699344", sig)).toBe(
       "This variant — Likely pathogenic / Uncertain significance (ClinVar 1699344)."
     );
+  });
+
+  it("uses the VEP forward allele when the stored bases are the coding strand", () => {
+    expect(clinvarClaimAlleles({
+      ref: "G",
+      alt: "A",
+      grch38_start: 123642563,
+      vep_vcf_string: "11-123642563-C-T",
+      strand: null,
+    })).toEqual([
+      { ref: "G", alt: "A" },
+      { ref: "C", alt: "T" },
+    ]);
   });
 
   it("complements a minus-strand coding SNV onto the ClinVar forward allele", () => {

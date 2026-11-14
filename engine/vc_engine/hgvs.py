@@ -12,6 +12,7 @@ import re
 
 _HGVS_DNA_PREFIXES = ("c.", "n.", "r.")
 _HGVS_DNA_PREFIX_RE = re.compile(r"^[cnr]\.", re.I)
+_HGVS_EDIT_RE = re.compile(r"delins|del|dup|ins|inv", re.I)
 
 
 def _hgvs_dna_kind(c_dot) -> str:
@@ -33,15 +34,22 @@ def _is_noncoding_dna_hgvs(c_dot, transcript=None) -> bool:
 
 
 def _normalize_dna_hgvs_prefix(c_dot) -> str:
-    """Keep ``c.``/``n.``/``r.``; invent ``c.`` only for bare coding-style tails."""
-    s = (c_dot or "").strip()
+    """Lowercase ``c.``/``n.``/``r.`` and del/dup/ins. Invent ``c.`` for a bare tail.
+
+    Ensembl rejects ``C.1142del``: the capital prefix makes the reference allele
+    length 0, so no genomic coordinate is returned.
+    """
+    s = re.sub(r"\s+", "", (c_dot or "").strip())
     if not s:
         return ""
-    if _HGVS_DNA_PREFIX_RE.match(s):
+    match = _HGVS_DNA_PREFIX_RE.match(s)
+    if match:
+        s = match.group(0).lower() + s[match.end():]
+    elif re.match(r"^-?\d+", s) or s[0] in "+-*":
+        s = f"c.{s}"
+    else:
         return s
-    if re.match(r"^-?\d+", s) or (s[0] in "+-*"):
-        return f"c.{s}"
-    return s
+    return _HGVS_EDIT_RE.sub(lambda m: m.group(0).lower(), s)
 
 
 def _strip_dna_hgvs_prefix(cc) -> str:
@@ -56,21 +64,66 @@ def _myvariant_c_dot_tail_norm(cc):
     return _strip_dna_hgvs_prefix(cc)
 
 
+_TX_ACCESSION_RE = re.compile(r"^(?:NM_|NR_|ENST)\d+", re.I)
+
+
+def _is_transcript_accession(transcript) -> bool:
+    return bool(_TX_ACCESSION_RE.match((transcript or "").strip()))
+
+
 def _vep_hgvs_query(transcript, c_dot, gene="") -> str:
-    """Build Ensembl VEP HGVS path segment (``NM_/NR_/ENST:…`` or ``GENE:…``)."""
-    cd = (c_dot or "").strip()
+    """Build one Ensembl VEP HGVS path segment.
+
+    RefSeq/Ensembl versions stay on the query (``NM_001326320.2:c.-56+1G>T``).
+    A versionless NM often 500/503s for UTR and intronic alleles. Version
+    stripping is only for MyVariant/ClinVar/SnpEff id matching, not this URL.
+    """
+    cd = _normalize_dna_hgvs_prefix(c_dot)
     if not cd:
         return ""
     tx = (transcript or "").strip()
-    if "." in tx:
-        tx = tx.split(".", 1)[0]
-    tx_u = tx.upper()
-    if tx_u.startswith(("NM_", "NR_", "ENST")):
+    if _is_transcript_accession(tx):
         return f"{tx}:{cd}"
     g = (gene or "").strip()
     if g:
         return f"{g}:{cd}"
     return ""
+
+
+def vep_hgvs_attempt_list(transcript, c_dot, gene="", enst="") -> list:
+    """VEP retries for a requested accession: versioned, then versionless, then ENST.
+
+    A ``GENE:c.`` query is not included once the user asked for NM_/NR_/ENST.
+    That fallback can land on a different isoform. When no accession was
+    requested, the single gene-level query is returned.
+    """
+    cd = _normalize_dna_hgvs_prefix(c_dot)
+    if not cd:
+        return []
+    out = []
+
+    def add(query):
+        if query and query not in out:
+            out.append(query)
+
+    raw = (transcript or "").strip()
+    if _is_transcript_accession(raw):
+        add(f"{raw}:{cd}")
+        base = raw.split(".", 1)[0]
+        if base != raw:
+            add(f"{base}:{cd}")
+        en = (enst or "").strip()
+        if _is_transcript_accession(en):
+            add(f"{en.split('.', 1)[0]}:{cd}")
+        return out
+    en = (enst or "").strip()
+    if _is_transcript_accession(en):
+        add(f"{en.split('.', 1)[0]}:{cd}")
+        return out
+    gene_q = _vep_hgvs_query("", c_dot, gene)
+    if gene_q:
+        add(gene_q)
+    return out
 
 
 def _c_dot_change_class(c_tail):
@@ -312,6 +365,27 @@ def _parse_missense_substitution_hgvs_p(hgvs_p):
         alt3 = _AA_ONE_TO_THREE.get(alt1, alt1)
         return {"pos": pos, "ref_1": ref1, "alt_1": alt1, "ref_3": ref3, "alt_3": alt3}
     return None
+
+
+def _pm5_different_missense(user_p, other_p):
+    """PM5 is a different missense at the same reference residue.
+
+    A frameshift, stop, synonymous change, or a substitution of a different
+    reference amino acid is not PM5.
+    """
+    user = _parse_missense_substitution_hgvs_p(user_p)
+    other = _parse_missense_substitution_hgvs_p(other_p)
+    if not user or not other or user["pos"] != other["pos"]:
+        return False
+    if user["ref_1"] in ("*", "X") or other["ref_1"] in ("*", "X"):
+        return False
+    if user["alt_1"] in ("*", "X") or other["alt_1"] in ("*", "X"):
+        return False
+    if user["ref_1"] != other["ref_1"]:
+        return False
+    if other["alt_1"] == other["ref_1"]:
+        return False
+    return user["alt_1"] != other["alt_1"]
 
 
 def _protein_position_from_hgvs_label(label):

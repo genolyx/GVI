@@ -68,6 +68,27 @@ def _clinvar_multi_vid_search_url(vids):
     return f"https://www.ncbi.nlm.nih.gov/clinvar/?term={urllib.parse.quote(term)}"
 
 
+def _clinvar_region_plp_search_url(chrom, start, end):
+    """Exploratory ClinVar P/LP search over a genomic interval."""
+    try:
+        lo = int(start)
+        hi = int(end)
+    except (TypeError, ValueError):
+        return ""
+    if lo <= 0 or hi <= 0:
+        return ""
+    if hi < lo:
+        lo, hi = hi, lo
+    contig = str(chrom or "").replace("chr", "").strip()
+    if not contig:
+        return ""
+    term = (
+        f"{contig}[Chromosome] AND {lo}:{hi}[Base Position] AND "
+        '(pathogenic[CLNSIG] OR "likely pathogenic"[CLNSIG])'
+    )
+    return f"https://www.ncbi.nlm.nih.gov/clinvar/?term={urllib.parse.quote(term)}"
+
+
 def _clinvar_gene_plp_search_url(gene):
     """Gene-wide P/LP ClinVar search (broader than filtered upstream/downstream lists)."""
     g = (gene or "").strip()

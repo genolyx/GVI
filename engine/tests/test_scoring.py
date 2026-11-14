@@ -106,6 +106,21 @@ def test_apply_acmg_gof_blocks_start_loss_pvs1():
     assert "PVS1" not in {c["code"] for c in out["criteria"]}
 
 
+def test_apply_acmg_frameshift_over_10_percent_nmd_escape_ignores_downstream():
+    out = apply_acmg({
+        "consequence": "frameshift",
+        "nmd_escape": True,
+        "nmd_escape_truncation_fraction": 0.749,
+        "has_downstream_pathogenic": True,
+        "auto_scrambled_pathogenic": True,
+        "disease_mechanism": "LOF",
+    })
+    pvs1 = [c for c in out["criteria"] if c["code"] == "PVS1"]
+    assert len(pvs1) == 1
+    assert "removes >10%" in pvs1[0]["desc"]
+    assert "downstream" not in pvs1[0]["desc"]
+
+
 def test_apply_acmg_null_variant_unknown_mechanism_is_pvs1_labeled_unknown():
     out = apply_acmg({
         "consequence": "nonsense",

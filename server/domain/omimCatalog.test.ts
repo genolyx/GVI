@@ -31,18 +31,22 @@ describe("OMIM catalog", () => {
         omimId: "134610",
         url: "https://omim.org/entry/134610",
         inheritance: "AD",
+        modes: ["AD"],
         disease: "Familial Mediterranean fever,AD",
       },
       {
         omimId: "249100",
         url: "https://omim.org/entry/249100",
         inheritance: "AR",
+        modes: ["AR"],
         disease: "Familial Mediterranean fever,AR",
       },
     ]);
     expect(index.get("TP53")?.[0].inheritance).toBe("");
     expect(index.get("RRAS2")?.[0].inheritance).toBe("AD/AR");
     expect(index.get("TEX11")?.[0].inheritance).toBe("X-linked");
+    expect(index.get("TEX11")?.[0].modes).toEqual(["XLR"]);
+    expect(index.get("RRAS2")?.[0].modes).toEqual(["AD", "AR"]);
     expect(index.get("TRMT10C")?.[0].disease).toBe("COMBINED OXIDATIVE PHOSPHORYLATION DEFICIENCY 30");
   });
 });
