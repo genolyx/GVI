@@ -30,6 +30,35 @@ export function normalizeChromosome(raw: string): string {
   return raw.replace(/^chr/i, "");
 }
 
+const FORWARD_ALLELE = /^[ACGT]+$/;
+
+/**
+ * Forward-strand GRCh38 allele for a stored variant.
+ * GRCh37 uses the lifted base. The reference and alternate stay the VCF alleles.
+ */
+export function grch38ForwardAllele(input: {
+  referenceBuild: "GRCh37" | "GRCh38";
+  chromosome: string;
+  position: number;
+  referenceAllele: string;
+  alternateAllele: string;
+  lifted?: LiftedLocus | null;
+}): { chrom: string; pos: number; ref: string; alt: string } | null {
+  const ref = input.referenceAllele.trim().toUpperCase();
+  const alt = input.alternateAllele.trim().toUpperCase();
+  if (!FORWARD_ALLELE.test(ref) || !FORWARD_ALLELE.test(alt) || ref === alt) return null;
+  if (input.referenceBuild === "GRCh38") {
+    const chrom = normalizeChromosome(input.chromosome);
+    if (!chrom || !Number.isInteger(input.position) || input.position <= 0) return null;
+    return { chrom, pos: input.position, ref, alt };
+  }
+  const lifted = input.lifted;
+  if (!lifted || !Number.isInteger(lifted.position) || lifted.position <= 0) return null;
+  const chrom = normalizeChromosome(lifted.chromosome);
+  if (!chrom) return null;
+  return { chrom, pos: lifted.position, ref, alt };
+}
+
 export function ensemblMapUrl(chromosome: string, position: number): string {
   const chrom = encodeURIComponent(normalizeChromosome(chromosome));
   return `${ENSEMBL_REST}/map/human/GRCh37/${chrom}:${position}..${position}/GRCh38?content-type=application/json`;
@@ -75,7 +104,7 @@ export async function liftGrch37To38(
   try {
     const response = await fetchImpl(url, {
       headers: { Accept: "application/json" },
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(20_000),
     });
     if (!response.ok) {
       return { ok: false, reason: `Ensembl map returned HTTP ${response.status}` };

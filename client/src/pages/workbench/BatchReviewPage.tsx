@@ -136,13 +136,14 @@ export default function BatchReviewPage() {
   );
   const ps4Already = criteria.some(criterion => criterion.baseCode === "PS4" || criterion.code === "PS4");
   const input = entry.input;
+  const backPath = entry.caseId ? `/workbench/${entry.caseId}` : `/workbench/batches/${batchId}`;
 
   return (
     <div className="space-y-4">
       <section className="rounded-2xl border border-border/80 bg-card p-5">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
           <div>
-            <button type="button" className="text-sm text-muted-foreground hover:text-foreground" onClick={() => navigate(`/workbench/batches/${batchId}`)}>
+            <button type="button" className="text-sm text-muted-foreground hover:text-foreground" onClick={() => navigate(backPath)}>
               ← {batch.data.batch.name}
             </button>
             <h1 className="mt-2 font-display text-3xl font-semibold tracking-tight">
@@ -208,7 +209,7 @@ export default function BatchReviewPage() {
           description={entry.status === "queued"
             ? "Queued until the classifier is free. This page will load the result when the run finishes."
             : entry.error?.message || "This page will load the result when the run finishes."}
-          action={<Button variant="outline" onClick={() => navigate(`/workbench/batches/${batchId}`)}><ArrowLeft className="mr-2 size-4" />Batch</Button>}
+          action={<Button variant="outline" onClick={() => navigate(backPath)}><ArrowLeft className="mr-2 size-4" />{entry.caseId ? "Case" : "Batch"}</Button>}
         />
       ) : documentQuery.isError ? (
         <StatePanel type="error" title="Failed to load annotation" description={documentQuery.error.message} onRetry={() => { void documentQuery.refetch(); }} />

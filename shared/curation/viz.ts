@@ -208,6 +208,7 @@ export const junctionAlignSchema = z
     anchor_hgvs: str,
     upstream_exon: int,
     downstream_exon: int,
+    junction_exon: int,
     map_type: str,
     deep_map: bool,
     scroll_hint: str,

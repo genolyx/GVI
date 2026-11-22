@@ -89,6 +89,75 @@ def _clinvar_region_plp_search_url(chrom, start, end):
     return f"https://www.ncbi.nlm.nih.gov/clinvar/?term={urllib.parse.quote(term)}"
 
 
+_TRUNC_MC_NAMES = frozenset({
+    "frameshift_variant",
+    "nonsense",
+    "stop_gained",
+    "splice_donor_variant",
+    "splice_acceptor_variant",
+    "initiator_codon_variant",
+    "start_lost",
+})
+
+
+def _clinvar_mc_names(raw):
+    """Sequence Ontology names from a ClinVar VCF MC field."""
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    names = []
+    for item in items:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        name = text.split("|")[-1].strip().lower().replace(" ", "_").replace("-", "_")
+        if name:
+            names.append(name)
+    return names
+
+
+def _clinvar_mc_is_truncating_plp_consequence(raw) -> bool:
+    """Frameshift, nonsense, canonical splice, or start-loss, and not missense."""
+    names = _clinvar_mc_names(raw)
+    if any(name in ("missense_variant", "missense") for name in names):
+        return False
+    return any(name in _TRUNC_MC_NAMES for name in names)
+
+
+def _clinvar_clnsig_is_pathogenic(raw) -> bool:
+    text = str(raw or "").strip().lower().replace("_", " ")
+    if not text or "conflicting" in text or "benign" in text or "uncertain" in text:
+        return False
+    return "pathogenic" in text
+
+
+def _clinvar_truncating_plp_search_term(gene, exclude_variation_id=""):
+    """ClinVar esearch term for other truncating P/LP alleles in one gene."""
+    g = (gene or "").strip()
+    if not g:
+        return ""
+    term = (
+        f'{g}[gene] AND ("clinsig pathogenic"[Properties] OR '
+        f'"clinsig likely pathogenic"[Properties]) AND '
+        f'("frameshift variant"[molecular consequence] OR nonsense[molecular consequence] OR '
+        f'"splice donor variant"[molecular consequence] OR '
+        f'"splice acceptor variant"[molecular consequence] OR '
+        f'"initiator codon variant"[molecular consequence]) NOT '
+        f'"missense variant"[molecular consequence]'
+    )
+    vid = str(exclude_variation_id or "").strip()
+    if vid.isdigit():
+        term = f"({term}) NOT {vid}[uid]"
+    return term
+
+
+def _clinvar_truncating_plp_search_url(gene, exclude_variation_id=""):
+    term = _clinvar_truncating_plp_search_term(gene, exclude_variation_id)
+    if not term:
+        return ""
+    return f"https://www.ncbi.nlm.nih.gov/clinvar/?term={urllib.parse.quote(term)}"
+
+
 def _clinvar_gene_plp_search_url(gene):
     """Gene-wide P/LP ClinVar search (broader than filtered upstream/downstream lists)."""
     g = (gene or "").strip()
@@ -96,6 +165,90 @@ def _clinvar_gene_plp_search_url(gene):
         return ""
     term = f'{g}[gene] AND (pathogenic[CLNSIG] OR "likely pathogenic"[CLNSIG])'
     return f"https://www.ncbi.nlm.nih.gov/clinvar/?term={urllib.parse.quote(term)}"
+
+
+def attach_gene_truncating_plp_count(parsed_data, http_session, vcf, gene):
+    """Count other truncating P/LP alleles. Local gene span first, then esearch.
+
+    Returns the count, or None when neither source could be read. Does not invent a zero.
+    """
+    vid = str(
+        (parsed_data or {}).get("clinvar_variation_id")
+        or (parsed_data or {}).get("clinvar_rcv")
+        or ""
+    ).strip()
+    if not vid.isdigit():
+        vid = ""
+    count = _count_truncating_plp_in_vcf(vcf, parsed_data or {}, gene, vid)
+    source = "local_vcf" if count is not None else ""
+    if count is None:
+        count = _count_truncating_plp_esearch(http_session, gene, vid)
+        if count is not None:
+            source = "esearch"
+    parsed_data["clinvar_gene_truncating_plp_count"] = count
+    parsed_data["clinvar_gene_truncating_plp_source"] = source
+    parsed_data["clinvar_gene_truncating_plp_link"] = _clinvar_truncating_plp_search_url(gene, vid)
+    return count
+
+
+def _count_truncating_plp_in_vcf(vcf, parsed_data, gene, exclude_variation_id):
+    chrom = str(
+        parsed_data.get("grch38_chrom")
+        or parsed_data.get("transcript_chrom")
+        or ""
+    ).replace("chr", "").strip()
+    try:
+        start = int(parsed_data.get("cds_genomic_start") or 0)
+        end = int(parsed_data.get("cds_genomic_end") or 0)
+    except (TypeError, ValueError):
+        return None
+    if vcf is None or not chrom or start < 1 or end < 1:
+        return None
+    if start > end:
+        start, end = end, start
+    start = max(1, start - 5)
+    end = end + 5
+    seen = set()
+    try:
+        records = vcf.fetch(chrom, start - 1, end)
+    except Exception:
+        return None
+    for rec in records:
+        info = getattr(rec, "info", {}) or {}
+        sig = info.get("CLNSIG") if hasattr(info, "get") else None
+        if isinstance(sig, (list, tuple)):
+            sig = sig[0] if sig else ""
+        if not _clinvar_clnsig_is_pathogenic(sig):
+            continue
+        geneinfo = info.get("GENEINFO", "") if hasattr(info, "get") else ""
+        if not _clinvar_geneinfo_matches(geneinfo, gene):
+            continue
+        mc = info.get("MC") if hasattr(info, "get") else None
+        if not _clinvar_mc_is_truncating_plp_consequence(mc):
+            continue
+        vid = str(getattr(rec, "id", "") or "").strip()
+        if not vid or vid in ("None", ".") or vid == exclude_variation_id:
+            continue
+        seen.add(vid)
+    return len(seen)
+
+
+def _count_truncating_plp_esearch(http_session, gene, exclude_variation_id):
+    term = _clinvar_truncating_plp_search_term(gene, exclude_variation_id)
+    if http_session is None or not term:
+        return None
+    try:
+        resp = http_session.get(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+            params={"db": "clinvar", "retmode": "json", "retmax": "0", "term": term},
+            timeout=25,
+        )
+        if getattr(resp, "status_code", 0) != 200:
+            return None
+        payload = resp.json() or {}
+        return int((payload.get("esearchresult") or {}).get("count"))
+    except (TypeError, ValueError, Exception):
+        return None
 
 
 def _clinvar_geneinfo_matches(geneinfo, symbol):

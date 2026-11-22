@@ -2,7 +2,7 @@ import type { Express, NextFunction, Request, Response } from "express";
 import { timingSafeEqual } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { curationRunEvents, curationRuns } from "../drizzle/schema";
+import { curationRunEvents, curationRuns, variants } from "../drizzle/schema";
 import { buildCurationSummary, curationDocumentSchema } from "../shared/curation/document";
 import { ENV } from "./_core/env";
 import { writeAuditEvent } from "./domain/audit";
@@ -20,6 +20,7 @@ import {
   getLeasedRun,
   reapExpiredCurationLeases,
 } from "./domain/curationQueue";
+import { grch38ForwardAllele, liftGrch37To38 } from "./domain/liftover";
 import { requireDb } from "./domain/tenant";
 import { notifyCuration } from "./telegramNotify";
 import { storageCreateUploadUrl } from "./storage";
@@ -130,6 +131,49 @@ export function registerEngineApiRoutes(app: Express) {
   });
 
   /**
+   * GRCh38 forward-strand allele for a variant-backed run.
+   * A failed enqueue liftover is retried here so a stale c. number can still be
+   * placed on the VCF site.
+   */
+  async function genomicAlleleForClaim(run: {
+    variantId: number | null;
+    organizationId: number;
+    input: { liftedLocus?: { chromosome: string; position: number; source: "ensembl_map"; from: { build: "GRCh37"; chromosome: string; position: number } } | null };
+  }) {
+    if (!run.variantId) return null;
+    const db = await requireDb();
+    const rows = await db
+      .select({
+        referenceBuild: variants.referenceBuild,
+        chromosome: variants.chromosome,
+        position: variants.position,
+        referenceAllele: variants.referenceAllele,
+        alternateAllele: variants.alternateAllele,
+      })
+      .from(variants)
+      .where(and(eq(variants.id, run.variantId), eq(variants.organizationId, run.organizationId)))
+      .limit(1);
+    const variant = rows[0];
+    if (!variant || (variant.referenceBuild !== "GRCh37" && variant.referenceBuild !== "GRCh38")) {
+      return null;
+    }
+    let lifted = run.input.liftedLocus ?? null;
+    if (variant.referenceBuild === "GRCh37" && !lifted) {
+      const lift = await liftGrch37To38(variant.chromosome, variant.position);
+      if (lift.ok) lifted = lift.locus;
+      else console.warn(`[EngineAPI] GRCh37 lift failed for variant ${run.variantId}: ${lift.reason}`);
+    }
+    return grch38ForwardAllele({
+      referenceBuild: variant.referenceBuild,
+      chromosome: variant.chromosome,
+      position: variant.position,
+      referenceAllele: variant.referenceAllele,
+      alternateAllele: variant.alternateAllele,
+      lifted,
+    });
+  }
+
+  /**
    * Lease the next queued run and hand back everything the worker needs: the engine
    * input, and presigned PUT URLs for the document and the raw engine response. The
    * worker never learns a storage credential.
@@ -159,13 +203,14 @@ export function registerEngineApiRoutes(app: Express) {
         metadata: { workerId, attempt: run.attempt },
       });
 
+      const genomic = await genomicAlleleForClaim(run);
       res.json({
         runId: run.id,
         organizationId: run.organizationId,
         attempt: run.attempt,
         contractVersion: "1.0",
         leaseExpiresAt: run.leaseExpiresAt,
-        input: run.input,
+        input: genomic ? { ...run.input, genomic } : run.input,
         documentUpload: {
           key: documentUpload.key,
           url: documentUpload.uploadUrl,

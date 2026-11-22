@@ -27,6 +27,7 @@ from vc_engine.isoform_map import (
     _synonym_is_same_genomic_snv,
     protein_anchor,
     same_residue_on_curated_frame,
+    transcript_base,
 )
 from vc_engine.util import _safe_int_or_none
 
@@ -295,10 +296,68 @@ def hgmd_protein_label(amino, positions) -> str:
     return ""
 
 
-def record_hgmd_allele(gene, hgvs_c, protein_positions, tag, disease, pmids, amino="") -> None:
+_HGMD_ACC = re.compile(r"^[A-Z]{2}\d+$")
+_HGMD_PAPER_ALLELE = re.compile(
+    r"((?:NM_|NR_|XM_|XR_|LRG_)\d+(?:\.\d+)?:[cng]\.[^\s|;,]+)",
+    re.I,
+)
+
+
+def _hgmd_accessions(acc_num) -> list:
+    """HGMD accession, such as CM1111628. Two letters and digits."""
+    text = str(acc_num or "").strip()
+    if not text or text.lower() in ("nan", "none"):
+        return []
+    out = []
+    for part in re.split(r"[,;|\s]+", text):
+        acc = part.strip().upper()
+        if _HGMD_ACC.fullmatch(acc) and acc not in out:
+            out.append(acc)
+    return out
+
+
+def _hgmd_paper_transcript_alleles(text) -> list:
+    """Transcript alleles written in the HGMD row, usually from the paper."""
+    out = []
+    for match in _HGMD_PAPER_ALLELE.finditer(str(text or "")):
+        label = match.group(1).strip()
+        if label and label not in out:
+            out.append(label)
+    return out
+
+
+def _clean_hgmd_refseq(refseq) -> str:
+    text = str(refseq or "").strip()
+    if not text or text.lower() in ("nan", "none"):
+        return ""
+    return text
+
+
+def _union_strings(row, key, values) -> None:
+    current = row.setdefault(key, [])
+    for value in values or []:
+        text = str(value or "").strip()
+        if text and text not in current:
+            current.append(text)
+
+
+def record_hgmd_allele(
+    gene,
+    hgvs_c,
+    protein_positions,
+    tag,
+    disease,
+    pmids,
+    amino="",
+    acc_num="",
+    refseq="",
+    hgvs_all="",
+) -> None:
     """Index one spreadsheet row for alternate-residue lookup. Called at HGMD mount.
 
     The caller passes each symbol from ``_hgmd_gene_symbols_for_index``.
+    A second row with the same c. (CM and CS for one allele) adds its accession
+    to the existing entry.
     """
     gene_u = str(gene or "").strip().upper()
     shown = _hgmd_display_c(hgvs_c)
@@ -320,7 +379,20 @@ def record_hgmd_allele(gene, hgvs_c, protein_positions, tag, disease, pmids, ami
             continue
         if pi > 0 and pi not in positions:
             positions.append(pi)
-    GLOBAL_HGMD_BY_GENE.setdefault(gene_u, []).append(
+    accs = _hgmd_accessions(acc_num)
+    papers = _hgmd_paper_transcript_alleles(hgvs_all)
+    filed_tx = _clean_hgmd_refseq(refseq)
+    bucket = GLOBAL_HGMD_BY_GENE.setdefault(gene_u, [])
+    for existing in bucket:
+        if existing.get("hgvs_c") != shown:
+            continue
+        _union_strings(existing, "acc_nums", accs)
+        _union_strings(existing, "pmids", clean_pmids)
+        _union_strings(existing, "paper_alleles", papers)
+        if filed_tx and not existing.get("refseq"):
+            existing["refseq"] = filed_tx
+        return
+    bucket.append(
         {
             "hgvs_c": shown,
             "anchor": parsed[0] if parsed else None,
@@ -329,8 +401,51 @@ def record_hgmd_allele(gene, hgvs_c, protein_positions, tag, disease, pmids, ami
             "disease": str(disease or "").strip()[:120],
             "pmids": clean_pmids,
             "amino": hgmd_protein_label(amino, positions),
+            "acc_nums": accs,
+            "refseq": filed_tx,
+            "paper_alleles": papers,
         }
     )
+
+
+def _hgmd_row_aliases(native_c, native_p, display_c, display_p, curated_refseq, ent, matched) -> list:
+    """Names to show after the curated c./p.
+
+    The HGMD row's own c. is included when it is not the curated spelling.
+    A transcript id from the paper is included only when that paper writes it.
+    """
+    row_tx = str((ent or {}).get("refseq") or "").strip()
+    matched_tx = str((matched or {}).get("refseq") or "").strip()
+    curated_base = transcript_base(curated_refseq)
+    native_tx = matched_tx
+    if row_tx and transcript_base(row_tx) != curated_base:
+        native_tx = row_tx
+    aliases = _allele_nomenclature_aliases_for_hit(
+        native_c,
+        native_p,
+        display_c,
+        display_p,
+        curated_refseq,
+        [],
+        native_refseq=native_tx,
+    )
+    display = str(display_c or native_c or "").strip()
+    seen = {re.sub(r"\s+", "", item) for item in aliases}
+    for label in (ent or {}).get("paper_alleles") or []:
+        text = str(label or "").strip()
+        tx, _, allele = text.partition(":")
+        if (
+            transcript_base(tx) == curated_base
+            and allele
+            and _hgmd_display_c(allele) == _hgmd_display_c(display)
+        ):
+            continue
+        key = re.sub(r"\s+", "", text)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        aliases.append(text)
+    return aliases
 
 
 def hgmd_alternate_residue_hits(gene, c_dot, hgvs_p="", equivalent=None, limit=25, isoform_maps=None, curated_refseq=""):
@@ -339,7 +454,9 @@ def hgmd_alternate_residue_hits(gene, c_dot, hgvs_p="", equivalent=None, limit=2
     The exact allele, including isoform synonyms passed in ``equivalent``, is left
     out. A different base change at the same c. coordinate is a nucleotide alternate.
     ``isoform_maps`` add those alternate c. anchors so a neighbor indexed only under
-    the other NM is found, and attach an ``also NM:c. / p.`` alias.
+    the other NM is found. An ``also NM:c.`` alias is the row's own transcript
+    when that numbering differs, or a transcript allele written in the HGMD paper
+    fields. Isoform maps are not copied into the alias.
 
     Amino-acid neighbors stay on the curated codon (any of its three bases). A
     short-isoform row is kept only when its c. lands in that codon and its protein
@@ -404,6 +521,9 @@ def hgmd_alternate_residue_hits(gene, c_dot, hgvs_p="", equivalent=None, limit=2
             alias = str(ent.get("alias") or "").strip()
             if alias:
                 packed["alias"] = alias
+            accs = [str(acc).strip() for acc in (ent.get("acc_nums") or []) if str(acc).strip()]
+            if accs:
+                packed["acc_nums"] = accs
             for key in ("display_hgvs_c", "display_hgvs_p", "c_dot_norm"):
                 val = str(ent.get(key) or "").strip()
                 if val:
@@ -444,14 +564,14 @@ def hgmd_alternate_residue_hits(gene, c_dot, hgvs_p="", equivalent=None, limit=2
                 maps,
                 curated_ref_aa=curated_ref,
             )
-            aliases = _allele_nomenclature_aliases_for_hit(
+            aliases = _hgmd_row_aliases(
                 hgvs_c,
                 ent.get("amino") or "",
                 display_c,
                 display_p,
                 curated_refseq,
-                maps,
-                native_refseq=str((matched or {}).get("refseq") or ""),
+                ent,
+                matched,
             )
             if aliases:
                 clause = "also " + "; ".join(aliases)

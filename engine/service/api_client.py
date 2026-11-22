@@ -45,6 +45,10 @@ class ClaimedRun:
     document_upload: PresignedUpload
     #: Where to PUT the unmodified engine response, kept for reproducibility.
     raw_upload: PresignedUpload
+    genomic_chrom: str = ""
+    genomic_pos: int = 0
+    genomic_ref: str = ""
+    genomic_alt: str = ""
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "ClaimedRun":
@@ -58,6 +62,11 @@ class ClaimedRun:
                 headers=block.get("headers") or {},
             )
 
+        genomic = variant.get("genomic") or {}
+        try:
+            genomic_pos = int(genomic.get("pos") or 0)
+        except (TypeError, ValueError):
+            genomic_pos = 0
         return cls(
             run_id=int(payload["runId"]),
             organization_id=int(payload["organizationId"]),
@@ -73,6 +82,10 @@ class ClaimedRun:
             run_literature=bool(variant.get("runLiterature", True)),
             document_upload=upload("documentUpload"),
             raw_upload=upload("rawUpload"),
+            genomic_chrom=str(genomic.get("chrom") or ""),
+            genomic_pos=genomic_pos,
+            genomic_ref=str(genomic.get("ref") or ""),
+            genomic_alt=str(genomic.get("alt") or ""),
         )
 
 

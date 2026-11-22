@@ -528,7 +528,9 @@
         document.getElementById('jaModalTitle').textContent = payload.title || 'Junction alignment';
         document.getElementById('jaModalSubtitle').textContent = payload.subtitle || (
             (payload.anchor_hgvs || '')
-            + (payload.downstream_exon ? (' · junction exon ' + payload.downstream_exon) : '')
+            + ((payload.junction_exon || payload.downstream_exon)
+                ? (' · junction exon ' + (payload.junction_exon || payload.downstream_exon))
+                : '')
             + ' · mRNA/cDNA sense (T,A,C,G); red underline = variant span (del/dup); Ter = 3-nt stop when in view'
         );
 

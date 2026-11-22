@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import re
 
 from vc_engine.regions import _partial_exon_internal_frameshift
 from vc_engine.truncation import is_severe_loss
@@ -131,6 +132,86 @@ def apply_clingen_disease_mechanism(parsed_data) -> None:
     parsed_data["disease_mechanism_citation"] = "ClinGen haploinsufficiency score 3"
 
 
+CLINVAR_TRUNCATION_LOF_CITATION = "ClinVar truncating P/LP (ClinGen HI is not 3)"
+
+
+def _stored_mechanism_label(raw) -> str:
+    mech = _normalize_disease_mechanism(raw)
+    if mech == "LOF":
+        return "LOF"
+    if mech == "GOF":
+        return "GOF"
+    if mech == "BOTH":
+        return "Both"
+    return "Unknown"
+
+
+def apply_lof_mechanism_from_truncating_plp(parsed_data) -> dict:
+    """Use other truncating ClinVar P/LP alleles when ClinGen HI is not 3.
+
+    HI = 3 stays the ClinGen call. A positive count can set Unknown to LOF.
+    GOF and Both are left as stored. The count is never treated as HI = 3,
+    and it does not by itself call the curated variant pathogenic.
+    """
+    score_raw = str(parsed_data.get("clingen_haplo_score") or "").strip()
+    hi_display = score_raw if score_raw and score_raw.upper() != "N/A" else "unavailable"
+    definitive = _clingen_haplo_score_int(parsed_data) == 3
+    raw_count = parsed_data.get("clinvar_gene_truncating_plp_count")
+    try:
+        count = int(raw_count) if raw_count is not None and str(raw_count).strip() != "" else None
+    except (TypeError, ValueError):
+        count = None
+    source = str(parsed_data.get("clinvar_gene_truncating_plp_source") or "").strip()
+    before = _normalize_disease_mechanism(parsed_data.get("disease_mechanism"))
+    support = (not definitive) and count is not None and count > 0
+    if support and before == "UNKNOWN":
+        parsed_data["disease_mechanism"] = "LOF"
+        parsed_data["disease_mechanism_citation"] = CLINVAR_TRUNCATION_LOF_CITATION
+    after = _stored_mechanism_label(parsed_data.get("disease_mechanism"))
+    source_bit = {"local_vcf": "local VCF", "esearch": "ClinVar esearch"}.get(source, source or "unavailable")
+    count_bit = "unavailable" if count is None else str(count)
+    if definitive:
+        note = (
+            "ClinGen haploinsufficiency score 3 already establishes loss of function. "
+            "The truncating P/LP count is context only and was not used as the fallback."
+        )
+    elif support and before == "UNKNOWN":
+        note = (
+            f"ClinVar has {count} other truncating P/LP variants "
+            "(nonsense / frameshift / canonical splice / start-loss). "
+            "Used as supporting evidence that LOF is an established disease mechanism "
+            "when ClinGen HI is not definitive."
+        )
+    elif support:
+        note = (
+            f"ClinVar has {count} other truncating P/LP variants "
+            "(nonsense / frameshift / canonical splice / start-loss). "
+            f"The stored {after} mechanism was kept."
+        )
+    elif count == 0:
+        note = (
+            "No other ClinVar truncating P/LP variants were counted. "
+            "Disease mechanism was not inferred from ClinVar."
+        )
+    else:
+        note = (
+            "ClinVar truncating P/LP count was unavailable. "
+            "Disease mechanism was not inferred from ClinVar."
+        )
+    evidence = {
+        "clingen_hi": hi_display,
+        "truncating_plp_count": count,
+        "truncating_plp_count_display": count_bit,
+        "source": source,
+        "source_display": source_bit,
+        "support": "Yes" if support else "No",
+        "disease_mechanism": after,
+        "note": note,
+    }
+    parsed_data["lof_mechanism_evidence"] = evidence
+    return evidence
+
+
 def _is_nullish_consequence(consequence: str) -> bool:
     return (
         "nonsense" in consequence
@@ -143,6 +224,27 @@ def _is_nullish_consequence(consequence: str) -> bool:
 
 def _is_canonical_splice(consequence: str) -> bool:
     return "splice_donor_variant" in consequence or "splice_acceptor_variant" in consequence
+
+
+def _junction_touches_invariant_bases(c_dot) -> bool | None:
+    """True when the allele includes a ±1 or ±2 splice base.
+
+    None when the notation is not an intronic junction allele, so callers that
+    only pass a splice consequence keep the existing path.
+    """
+    text = re.sub(r"\s+", "", str(c_dot or "")).lower()
+    if ":" in text:
+        text = text.rsplit(":", 1)[-1]
+    if not text.startswith("c."):
+        return None
+    ranged = re.search(r"c\.(-?\d+)([+\-])(\d+)_\1\2(\d+)(dup|del)$", text)
+    if ranged:
+        near, far = sorted((int(ranged.group(3)), int(ranged.group(4))))
+        return near <= 2 and far >= 1
+    point = re.search(r"c\.(-?\d+)([+\-])(\d+)", text)
+    if not point:
+        return None
+    return int(point.group(3)) in (1, 2)
 
 
 def _pm1_hotspot_desc(parsed_data) -> str | None:
@@ -288,43 +390,20 @@ def apply_acmg(parsed_data, splice_points=None, nmd_points=None):
         # through to structural PVS1/PM4 or the generic splice-donor PVS1.
         pass
     elif _partial_exon_internal_frameshift(parsed_data) and not gof_blocks:
-        # Coding SNV whose splice product is an out-of-frame exon-internal
-        # cryptic site. Score the frameshift (NMD / C-terminal loss / downstream
-        # P/LP). Do not use skipped-exon P/LP.
-        try:
-            nf = float(trunc_frac or 0)
-        except (TypeError, ValueError):
-            nf = 0.0
-        if not nmd_escape:
-            criteria.append({
-                "code": "PVS1",
-                "desc": (
-                    "Exon-internal cryptic splice is out-of-frame and introduces a "
-                    "premature stop — NMD is predicted"
-                ),
-                "type": "pathogenic",
-                "weight": "very_strong",
-            })
-        elif is_severe_loss(nf):
-            criteria.append({
-                "code": "PVS1",
-                "desc": (
-                    "Exon-internal cryptic splice escapes NMD but the frameshift "
-                    f"removes >= 10% of the protein ({nf:.1%})"
-                ),
-                "type": "pathogenic",
-                "weight": "very_strong",
-            })
-        elif has_downstream_pathogenic or parsed_data.get("auto_scrambled_pathogenic"):
-            criteria.append({
-                "code": "PVS1",
-                "desc": (
-                    "Exon-internal cryptic splice escapes NMD; frameshift removes "
-                    "a C-terminal region that harbors downstream P/LP evidence"
-                ),
-                "type": "pathogenic",
-                "weight": "very_strong",
-            })
+        # Coding change with an exon-internal cryptic product. The NMD and
+        # frameshift math stay on the review. This is not a canonical ±1/±2
+        # splice site, so it does not receive PVS1.
+        pass
+    elif (
+        _is_canonical_splice(consequence)
+        and _junction_touches_invariant_bases(parsed_data.get("c_dot")) is False
+        and not gof_blocks
+    ):
+        # A duplication or deletion beside the junction, such as c.571-11_571-10dup,
+        # can be labeled splice_acceptor because it sits within 20 bp. The
+        # invariant dinucleotide is intact, so the product math stays and PVS1
+        # does not apply.
+        pass
     elif _is_nullish_consequence(consequence) and not gof_blocks:
         if consequence == "start_lost" or parsed_data.get("met_reinitiation"):
             if start_lost_pathogenic:

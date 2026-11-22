@@ -770,6 +770,105 @@ def test_uniprot_truncation_feature_relation():
 def test_format_uniprot_feature_label():
     assert _format_uniprot_feature_label("Kinase", 10, 50) == "Kinase (aa 10–50)"
     assert _format_uniprot_feature_label("Kinase", 0, 0) == "Kinase"
+    assert _format_uniprot_feature_label(
+        "Cadherin-like region 3 (CLD3)", 265, 379, "Region"
+    ) == "Region: Cadherin-like region 3 (CLD3) (aa 265–379)"
+
+
+def test_uniprot_named_region_is_included():
+    from vc_engine.uniprot import _uniprot_feature_included
+
+    assert _uniprot_feature_included({
+        "type": "Region",
+        "description": "Cadherin-like region 3 (CLD3)",
+    })
+    assert _uniprot_feature_included({"type": "Region", "description": "disordered"})
+    assert _uniprot_feature_included({"type": "Binding site", "description": "Ca2+"})
+    assert not _uniprot_feature_included({"type": "Helix", "description": "Helix"})
+
+
+def test_point_uniprot_feature_is_not_called_a_ptc():
+    from vc_engine.analyze import _append_uniprot_domain_logic_section
+
+    sections = []
+    _append_uniprot_domain_logic_section(sections, {
+        "uniprot_domain_checked": True,
+        "uniprot_domain_mode": "point",
+        "has_critical_domain": True,
+        "critical_domain_names": "DNA binding: HMG box (aa 41–109)",
+        "critical_domain_at_ptc": ["DNA binding: HMG box (aa 41–109)"],
+        "critical_domain_lost_downstream": [],
+        "protein_start": 60,
+        "uniprot_residue": 60,
+        "uniprot_coordinate_note": "matched NM_003106.4 → canonical P48431",
+        "uniprot_secondary_structure": ["Helix (aa 47–62)"],
+    })
+    body = sections[0][1]
+    assert "HMG box (aa 41–109) at aa 60" in body
+    assert "matched NM_003106.4 → canonical P48431" in body
+    assert "Overlap: Yes" in body
+    assert "Helix (aa 47–62)" in body
+    assert "PTC" not in body
+
+
+def test_uniprot_coordinate_note_uses_refseq_xref_when_no_isoform_rewrite():
+    from vc_engine.uniprot import _uniprot_coordinate_note
+
+    entry = {
+        "uniProtKBCrossReferences": [{
+            "database": "RefSeq",
+            "id": "NP_003097.1",
+            "properties": [{"key": "NucleotideSequenceId", "value": "NM_003106.4"}],
+        }],
+        "features": [
+            {"type": "Helix", "location": {"start": {"value": 47}, "end": {"value": 62}}},
+        ],
+    }
+    assert _uniprot_coordinate_note(entry, "NM_003106", "P48431", 60) == (
+        "matched NM_003106.4 → canonical P48431"
+    )
+    entry["features"].append({
+        "type": "Alternative sequence",
+        "location": {"start": {"value": 50}, "end": {"value": 70}},
+    })
+    assert _uniprot_coordinate_note(entry, "NM_003106", "P48431", 60) == ""
+
+
+def test_plp_transcript_query_includes_overlapping_locus_coding_names():
+    from vc_engine.analyze import _plp_transcript_coding_query
+
+    query = _plp_transcript_coding_query("SOX2", "NM_003106")
+    assert "clinvar.hgvs.coding:*NM_003106*" in query
+    assert "clinvar.gene.symbol:SOX2" in query
+
+
+def test_sox2_ot_indexed_hit_is_a_regional_hotspot_on_nm_003106():
+    from vc_engine.analyze import _classify_local_allele_hit
+
+    hit = {
+        "clinvar": {
+            "variant_id": "986770",
+            "gene": {"symbol": "SOX2-OT"},
+            "hgvs": {
+                "coding": ["NM_003106.4:c.166C>G"],
+                "protein": ["NP_003097.1:p.Arg56Gly"],
+            },
+            "rcv": [{"clinical_significance": "Pathogenic"}],
+        }
+    }
+    parsed = {
+        "clinvar_rcv": "",
+        "consequence": "missense",
+        "hgvs_c": "c.178G>C",
+        "hgvs_p": "p.Ala60Pro",
+        "c_dot": "c.178G>C",
+    }
+    kind, entry = _classify_local_allele_hit(
+        hit, parsed, "NM_003106", 60, "178", None, ""
+    )
+    assert kind == "regional"
+    assert entry["hgvs_c"] == "c.166C>G"
+    assert "Arg56Gly" in entry["hgvs_p"]
 
 
 def test_pick_dbnsfp_uniprot_prefers_swiss_prot_over_trembl():
@@ -1728,7 +1827,10 @@ def test_nkx2_1_alternate_numbering_does_not_search_remapped_residue():
         h.record_hgmd_allele("NKX2-1", "c.632A>T", [211], "DM", "", ["100"], amino="Asn-Ile")
         h.record_hgmd_allele("NKX2-1", "c.631A>T", [211], "DM", "", ["200"], amino="Lys-Ter")
         h.record_hgmd_allele("NKX2-1", "c.632A>G", [211], "DM", "", ["300"], amino="Asn-Ser")
-        h.record_hgmd_allele("NKX2-1", "c.722A>G", [241], "DM", "", ["400"], amino="Asn-Ser")
+        h.record_hgmd_allele(
+            "NKX2-1", "c.722A>G", [241], "DM", "", ["400"], amino="Asn-Ser",
+            hgvs_all="The paper also writes NM_003317.4:c.632A>G",
+        )
         found = h.hgmd_alternate_residue_hits(
             "NKX2-1",
             "c.722A>T",
@@ -1748,11 +1850,46 @@ def test_nkx2_1_alternate_numbering_does_not_search_remapped_residue():
         assert "p.Asn211Ser" in short["alias"]
         assert "c.542" not in short["alias"]
         assert "NM_003317.4:c.632A>G" in amino["c.722A>G"]["alias"]
-        assert "p.Asn211Ser" in amino["c.722A>G"]["alias"]
+        assert "c.542" not in amino["c.722A>G"]["alias"]
         nuc = {row["hgvs_c"] for row in found["nucleotide"]}
         assert "c.632A>G" in nuc
         assert "c.632A>T" not in nuc
         assert "c.631A>T" not in nuc
+    finally:
+        h.GLOBAL_HGMD_BY_GENE.clear()
+        h.GLOBAL_HGMD_BY_GENE.update(saved)
+
+
+def test_ret_same_amino_acid_lists_hgmd_accession_not_every_transcript():
+    """c.1079G>A is one allele with two HGMD names. Other RET transcripts are not papers."""
+    import vc_engine.hgmd as h
+
+    maps = [
+        {"refseq": f"NM_0014067{n}.1", "hgvs_c": f"c.{900 + n}G>A", "cds_delta": n - 179, "aa_delta": 0}
+        for n in range(8)
+    ]
+    saved = {gene: list(rows) for gene, rows in h.GLOBAL_HGMD_BY_GENE.items()}
+    h.GLOBAL_HGMD_BY_GENE.clear()
+    try:
+        h.record_hgmd_allele(
+            "RET", "c.1079G>A", [360], "DM?", "Hirschsprung disease", ["22174939"],
+            amino="Arg-Gln", acc_num="CM1111628", refseq="NM_020975.6",
+            hgvs_all="1079GtoA | R360Q",
+        )
+        h.record_hgmd_allele(
+            "RET", "c.1079G>A", [360], "DM?", "", ["22174939"],
+            amino="Arg-Gln", acc_num="CS1110909", refseq="NM_020975.6",
+        )
+        found = h.hgmd_alternate_residue_hits(
+            "RET", "c.1078C>T", "p.Arg360Trp",
+            isoform_maps=maps, curated_refseq="NM_020975.6",
+        )
+        rows = found["amino_acid"]
+        assert [row["hgvs_c"] for row in rows] == ["c.1079G>A"]
+        assert rows[0]["acc_nums"] == ["CM1111628", "CS1110909"]
+        assert rows[0]["disease"] == "Hirschsprung disease"
+        assert "alias" not in rows[0]
+        assert "NM_0014067" not in rows[0].get("alias", "")
     finally:
         h.GLOBAL_HGMD_BY_GENE.clear()
         h.GLOBAL_HGMD_BY_GENE.update(saved)
@@ -2185,6 +2322,49 @@ def test_clinvar_multi_vid_search_url():
     assert _clinvar_multi_vid_search_url([]) == ""
 
 
+def test_truncating_plp_count_uses_local_span_and_skips_missense():
+    from vc_engine.clinvar import attach_gene_truncating_plp_count
+
+    class Rec:
+        def __init__(self, vid, sig, gene, mc):
+            self.id = vid
+            self.info = {"CLNSIG": [sig], "GENEINFO": f"{gene}:1", "MC": [mc]}
+
+    class Vcf:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetch(self, chrom, start, end):
+            assert chrom == "3"
+            assert start == 99
+            assert end == 210
+            return self.rows
+
+    parsed = {
+        "grch38_chrom": "chr3",
+        "cds_genomic_start": 105,
+        "cds_genomic_end": 205,
+        "clinvar_rcv": "99",
+    }
+    vcf = Vcf([
+        Rec("99", "Pathogenic", "SOX2", "SO:0001589|frameshift_variant"),
+        Rec("10", "Pathogenic", "SOX2", "SO:0001589|frameshift_variant"),
+        Rec("11", "Likely_pathogenic", "SOX2", "SO:0001587|nonsense"),
+        Rec("12", "Pathogenic", "SOX2", "SO:0001583|missense_variant"),
+        Rec("13", "Pathogenic", "SOX2", "SO:0001587|nonsense,SO:0001583|missense_variant"),
+        Rec("14", "Benign", "SOX2", "SO:0001589|frameshift_variant"),
+        Rec("15", "Pathogenic", "SOX2-OT", "SO:0001575|splice_donor_variant"),
+        Rec("16", "Pathogenic", "SOX2", "SO:0001582|initiator_codon_variant"),
+    ])
+    # Missense is a single MC string that also names nonsense, so the whole record is excluded.
+    vcf.rows[4].info["MC"] = ["SO:0001587|nonsense", "SO:0001583|missense_variant"]
+    count = attach_gene_truncating_plp_count(parsed, None, vcf, "SOX2")
+    assert count == 3
+    assert parsed["clinvar_gene_truncating_plp_source"] == "local_vcf"
+    import urllib.parse
+    assert "NOT 99[uid]" in urllib.parse.unquote(parsed["clinvar_gene_truncating_plp_link"])
+
+
 def test_clinvar_gene_plp_search_url():
     from vc_engine.clinvar import _clinvar_gene_plp_search_url
 
@@ -2501,6 +2681,37 @@ def test_pre_atg_utr_donor_does_not_score_as_coding_null():
         "disease_mechanism": "LOF",
     })["criteria"]
     assert any(c.get("code") == "PVS1" for c in plain)
+
+
+def test_near_splice_indel_without_predictor_is_not_exon_skip():
+    from vc_engine.splice import (
+        _apply_canonical_splice_hgvs_override,
+        _structural_exon_skip_allowed,
+    )
+
+    quiet = {
+        'c_dot': 'c.210+5_210+10del',
+        'consequence': 'intron_variant',
+        'spliceai_ds_ag': 0.0,
+        'spliceai_ds_al': 0.05,
+        'spliceai_ds_dg': 0.01,
+        'spliceai_ds_dl': 0.0,
+        'pangolin_ds_sg': 0.01,
+        'pangolin_ds_sl': 0.06,
+    }
+    assert _structural_exon_skip_allowed(quiet, quiet['c_dot']) is False
+    _apply_canonical_splice_hgvs_override(quiet)
+    assert quiet.get('canonical_splice_junction') is not True
+    assert quiet['consequence'] == 'intron_variant'
+
+    supported = dict(quiet, spliceai_ds_dl=0.55)
+    assert _structural_exon_skip_allowed(supported, supported['c_dot']) is True
+
+    canonical = {'c_dot': 'c.210+1G>A', 'consequence': 'intron_variant'}
+    assert _structural_exon_skip_allowed(canonical, canonical['c_dot']) is True
+    _apply_canonical_splice_hgvs_override(canonical)
+    assert canonical['canonical_splice_junction'] is True
+    assert canonical['consequence'] == 'splice_donor_variant'
 
 
 def test_canonical_splice_junction_pre_atg_acceptor():
@@ -4392,6 +4603,52 @@ def test_proximal_acceptor_resolves_canonical_junction_alleles():
     assert _resolve_splice_junction_locus('c.2002-3C>G', None) is None
 
 
+def test_initiator_exon_skip_is_start_loss_not_internal_deletion():
+    from vc_engine.splice import (
+        _apply_initiator_exon_skip_start_loss,
+        _suppress_start_loss_nmd_for_exon_skip_primary,
+    )
+
+    codons = ['ATG'] + ['AAA'] * 130 + ['ATG'] + ['AAA'] * 167
+    codons[62] = 'ATG'
+    pd = {
+        'c_dot': 'c.210+5_210+10del',
+        'variant_exon': 2,
+        'splice_target_start_cds': 1,
+        'splice_target_end_cds': 210,
+        'splice_is_in_frame': True,
+        'splice_fraction_lost': 70 / 299,
+        'protein_length': 299,
+        'cds_seq': ''.join(codons),
+        'splice_frame_math': 'Exon 2 length 210 bp: multiple of 3 — In-Frame Skip.',
+        'coding_exons': [
+            {'anatomical_rank': 2, 'start_cds': 1, 'end_cds': 210},
+            {'anatomical_rank': 4, 'start_cds': 394, 'end_cds': 444},
+        ],
+        'splice_deleted_coords': {'chr': '11', 'start': 1, 'end': 2},
+        'spliceai_exon_skip_spliceai_primary': True,
+    }
+    assert _apply_initiator_exon_skip_start_loss(pd)
+    assert pd['initiator_exon_skip'] is True
+    assert pd['met_reinitiation'] is True
+    assert pd['next_methionine_position'] == 132
+    assert pd['next_methionine_exon'] == 4
+    assert abs(pd['nmd_escape_truncation_fraction'] - (132 / 299)) < 0.001
+    assert 'initiation codon' in pd['nmd_decision_basis']
+    assert 'canonical splice null' in pd['initiator_exon_skip_sop']
+    _suppress_start_loss_nmd_for_exon_skip_primary(pd)
+    assert pd['next_methionine_position'] == 132
+
+    internal = {
+        'splice_target_start_cds': 211,
+        'splice_target_end_cds': 343,
+        'splice_is_in_frame': True,
+        'cds_seq': ''.join(codons),
+        'protein_length': 299,
+    }
+    assert _apply_initiator_exon_skip_start_loss(internal) is False
+
+
 def test_suppress_start_loss_nmd_for_in_frame_exon_skip():
     from vc_engine.splice import _suppress_start_loss_nmd_for_exon_skip_primary
 
@@ -4759,6 +5016,51 @@ def test_junction_align_exon_skip_donor_dup():
     assert any(s.get('kind') == 'dup' for s in ref_track['spans'])
 
 
+def test_junction_align_intronic_donor_del_keeps_gt():
+    """c.N+5_N+10del leaves the GT and underlines the deleted intron bases."""
+    from vc_engine.splice import _junction_align_payload_exon_skip_loss
+
+    exon_tail = 'CACAATTTTTAAAG'  # c.197–210
+    cds = 'ATG' + ('N' * 193) + exon_tail + ('G' * 80)
+    pd = {
+        'gene': 'SC5D',
+        'c_dot': 'c.210+5_210+10del',
+        'consequence': 'splice_donor_variant',
+        'splice_frame_math': 'In-frame whole-exon skip',
+        'splice_is_in_frame': True,
+        'splice_fraction_lost': 0.234,
+        'variant_exon': 2,
+        'cds_seq': cds,
+        'coding_exons': [{
+            'anatomical_rank': 2,
+            'start_cds': 100,
+            'end_cds': 210,
+            'chr': '11',
+            'start': 1,
+            'end': 200,
+        }, {
+            'anatomical_rank': 3,
+            'start_cds': 211,
+            'end_cds': 300,
+            'chr': '11',
+            'start': 201,
+            'end': 400,
+        }],
+    }
+    payload = _junction_align_payload_exon_skip_loss(pd)
+    assert payload.get('eligible'), payload.get('reason')
+    assert payload.get('junction_exon') == 2
+    mut = next(t for t in payload['tracks'] if t['id'] == 'mutant')
+    ref = next(t for t in payload['tracks'] if t['id'] == 'reference')
+    assert len(mut['bases']) == len(ref['bases'])
+    assert not any(m.get('kind') == 'splice_loss' for m in mut.get('markers') or [])
+    deleted_hgvs = [b.get('hgvs') for b in mut['bases'] if b.get('kind') == 'deleted']
+    assert deleted_hgvs == [f'c.210+{off}' for off in range(5, 11)]
+    gt = next(b for b in mut['bases'] if b.get('hgvs') == 'c.210+1')
+    assert gt['kind'] == 'splice_gt'
+    assert any('6 nt deleted' in (s.get('label') or '') for s in ref.get('spans') or [])
+
+
 def test_junction_align_exon_skip_donor_exon_intron_del():
     """c.N_N+Mdel at donor — deletion must appear on the primary mutant track."""
     from vc_engine.splice import _junction_align_payload_exon_skip_loss
@@ -4793,9 +5095,12 @@ def test_junction_align_exon_skip_donor_exon_intron_del():
     assert payload.get('eligible'), payload.get('reason')
     mut_track = next(t for t in payload['tracks'] if t['id'] == 'mutant')
     ref_track = next(t for t in payload['tracks'] if t['id'] == 'reference')
-    assert len(mut_track['bases']) == len(ref_track['bases']) - 5
+    assert len(mut_track['bases']) == len(ref_track['bases'])
+    deleted = [b for b in mut_track['bases'] if b.get('kind') == 'deleted']
+    assert len(deleted) == 5
     assert any(s.get('kind') == 'variant' for s in mut_track.get('spans') or [])
     assert any(s.get('kind') == 'variant' for s in ref_track.get('spans') or [])
+    assert any(m.get('kind') == 'splice_loss' for m in mut_track.get('markers') or [])
 
 
 def test_junction_snap_cryptic_gain_finds_gt_not_ac():

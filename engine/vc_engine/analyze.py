@@ -55,7 +55,9 @@ from vc_engine.hgvs import (
     _protein_position_from_hgvs_label,
     _is_transcript_accession,
     _vep_hgvs_query,
+    hgvs_query_is_gene_level,
     format_genomic_hgvs,
+    hgvs_c_from_vep_transcript,
     vep_hgvs_attempt_list,
     rsid_from_vep_hit,
 )
@@ -85,8 +87,8 @@ from vc_engine.truncation import (
     parse_nonsense_stop_aa_from_hgvs,
     start_loss_fraction_from_next_met,
 )
-from vc_engine.scoring import apply_acmg, apply_clingen_disease_mechanism, apply_rubric
-from vc_engine.splice import SPLICEAI_RECONCILE_MIN, _append_deep_intronic_splice_logic_sections, _append_nmd_escape_clinical_context, _append_splice_product_logic_sections, _append_splice_support_sections, _append_truncation_nmd_sections, _apply_canonical_splice_hgvs_override, _apply_coding_snv_loss_exon_skip, _apply_near_splice_region_context, _apply_early_oof_exon_skip_next_met, _early_oof_next_met_sop_sentence, _apply_exon_skip_truncation_as_primary, _apply_pre_atg_splice_acceptor_context, _apply_pre_atg_splice_donor_context, _build_junction_align_payload, _build_splice_products_panel_html, _build_splice_variant_intro_short, _build_splice_viz_payload, _canonical_splice_junction_from_hgvs, _coding_exon_row_is_genomic, _coding_snv_spliceai_loss_site, _consequence_is_acceptor_splice, _consequence_is_donor_splice, _deep_intronic_signal_label, _defer_whole_exon_skip_to_deep_intronic, _ensure_cds_seq, complete_coding_frameshift_hgvs, append_early_frameshift_next_met_sop, _reinitiation_after_aa, _ensure_coding_exons_for_splice_viz, _stop_lost_cds_and_utr, _ensure_protein_length_from_coding_exons, _ensure_splice_secondary_cryptic_gain, _finalize_splice_report_narratives, _format_whole_exon_skip_hgvs_p, _hit_at_user_splice_junction_locus, _hydrate_exon_skip_truncation_metrics, _install_ensembl_genomic_exons, _junction_align_ruler_ticks, _logic_csq_is_splice_context, _logic_lines_block, _mark_oof_exon_skip_nmd_provisional, _logic_section_text_plain, _logic_should_show_deep_intronic_context, _lookup_clinvar_plp_downstream_of_ptc, _met_reinitiation_applies, _missense_same_codon_different_change, _normalize_to_forward_strand, _oofs_exon_skip_ptc_cds_and_cdna, _reconcile_splice_model_precedence, refresh_pre_atg_deep_intronic_readouts, _resolve_cryptic_splice_outcome, _resolve_exon_internal_cryptic_outcome, _resolve_splice_junction_locus, _same_canonical_splice_junction_locus, _select_splice_coding_exon, _set_spliceai_narrative_sentence, _should_show_spliceai_narrative_in_logic, _splice_cdna_anchor_from_hgvs, _splice_variant_intro_is_complete, _spliceai_exon_skip_takes_precedence_over_weak_cryptic, _refresh_secondary_gain_at_spliceai_dp, _spliceai_scores_4, _spliceai_secondary_acceptor_parallel_exon_skip_math, _spliceai_secondary_donor_parallel_exon_skip_math, _spliceai_variant_locus_string, _stash_transcript_mrna_exon_metadata, _suppress_start_loss_nmd_for_exon_skip_primary, _translate_cds_aas, _whole_exon_skip_primary_resolved, compute_deep_intronic_splice_math, compute_deep_intronic_spliceai_products
+from vc_engine.scoring import apply_acmg, apply_clingen_disease_mechanism, apply_lof_mechanism_from_truncating_plp, apply_rubric
+from vc_engine.splice import SPLICEAI_RECONCILE_MIN, _append_deep_intronic_splice_logic_sections, _append_nmd_escape_clinical_context, _append_splice_product_logic_sections, _append_splice_support_sections, _append_truncation_nmd_sections, _apply_canonical_splice_hgvs_override, _structural_exon_skip_allowed, _apply_coding_snv_loss_exon_skip, _apply_near_splice_region_context, _apply_exonic_edge_splice_region_note, _apply_early_oof_exon_skip_next_met, _apply_initiator_exon_skip_start_loss, _early_oof_next_met_sop_sentence, _apply_exon_skip_truncation_as_primary, _apply_pre_atg_splice_acceptor_context, _apply_pre_atg_splice_donor_context, _lock_pre_atg_utr_donor_locus, _build_junction_align_payload, _build_splice_products_panel_html, _build_splice_variant_intro_short, _build_splice_viz_payload, _canonical_splice_junction_from_hgvs, _coding_exon_row_is_genomic, _coding_snv_spliceai_loss_site, _consequence_is_acceptor_splice, _consequence_is_donor_splice, _deep_intronic_signal_label, _defer_whole_exon_skip_to_deep_intronic, _ensure_cds_seq, complete_coding_frameshift_hgvs, append_early_frameshift_next_met_sop, _reinitiation_after_aa, _ensure_coding_exons_for_splice_viz, _stop_lost_cds_and_utr, _ensure_protein_length_from_coding_exons, _ensure_splice_secondary_cryptic_gain, _finalize_splice_report_narratives, _format_whole_exon_skip_hgvs_p, _hit_at_user_splice_junction_locus, _hydrate_exon_skip_truncation_metrics, _install_ensembl_genomic_exons, _junction_align_ruler_ticks, _logic_csq_is_splice_context, _logic_lines_block, _mark_oof_exon_skip_nmd_provisional, _logic_section_text_plain, _logic_should_show_deep_intronic_context, _lookup_clinvar_plp_downstream_of_ptc, _met_reinitiation_applies, _missense_same_codon_different_change, _normalize_to_forward_strand, _oofs_exon_skip_ptc_cds_and_cdna, _reconcile_splice_model_precedence, refresh_pre_atg_deep_intronic_readouts, _resolve_cryptic_splice_outcome, _resolve_exon_internal_cryptic_outcome, _resolve_splice_junction_locus, _same_canonical_splice_junction_locus, _select_splice_coding_exon, _set_spliceai_narrative_sentence, _should_show_spliceai_narrative_in_logic, _splice_cdna_anchor_from_hgvs, _splice_variant_intro_is_complete, _spliceai_exon_skip_takes_precedence_over_weak_cryptic, _refresh_secondary_gain_at_spliceai_dp, _spliceai_scores_4, _spliceai_secondary_acceptor_parallel_exon_skip_math, _spliceai_secondary_donor_parallel_exon_skip_math, _spliceai_variant_locus_string, _stash_transcript_mrna_exon_metadata, _suppress_start_loss_nmd_for_exon_skip_primary, _translate_cds_aas, _whole_exon_skip_primary_resolved, compute_deep_intronic_splice_math, compute_deep_intronic_spliceai_products
 from vc_engine.spliceai import _apply_emg_spliceai_ds_only, _apply_emg_spliceai_if_broad_unavailable, _emg_spliceai_ds_snapshot, _ingest_spliceai_broad_json, _refresh_spliceai_in_silico_source
 from vc_engine.state import clingen_db, clingen_gene_lookup
 from vc_engine.uniprot import (
@@ -504,6 +506,55 @@ def _ensure_user_nm_on_refseq_synonyms(parsed_data, target_nm_base, c_dot):
     parsed_data["refseq_nm_synonyms"] = _sort_refseq_synonym_pairs(cur)
 
 
+def _hgvs_c_from_genomic_allele(http_session, genomic, transcript) -> str:
+    """Current c. on this transcript for a GRCh38 forward-strand allele.
+
+    A VCF can carry a c. number from an older transcript version. When that
+    string no longer matches the reference, the genomic allele is the variant.
+    """
+    if not isinstance(genomic, dict):
+        return ""
+    chrom = str(genomic.get("chrom") or "").strip()
+    ref = str(genomic.get("ref") or "").strip().upper()
+    alt = str(genomic.get("alt") or "").strip().upper()
+    try:
+        pos = int(genomic.get("pos") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if pos <= 0 or not chrom or not ref or not alt or ref == alt:
+        return ""
+    end = pos + max(len(ref), 1) - 1
+    hgvs_g = format_genomic_hgvs(chrom, pos, end, ref, alt)
+    if hgvs_g.lower().startswith("chr"):
+        hgvs_g = hgvs_g[3:]
+    if not hgvs_g:
+        return ""
+    url = (
+        "https://rest.ensembl.org/vep/human/hgvs/"
+        f"{urllib.parse.quote(hgvs_g, safe='')}?hgvs=1"
+    )
+    try:
+        resp = http_session.get(url, timeout=60)
+    except Exception as exc:
+        print(f"[vep] genomic {hgvs_g} request failed: {exc}")
+        return ""
+    if getattr(resp, "status_code", 0) != 200:
+        return ""
+    try:
+        hits = resp.json()
+    except Exception:
+        return ""
+    if not isinstance(hits, list) or not hits or not isinstance(hits[0], dict):
+        return ""
+    allele = str(hits[0].get("allele_string") or "")
+    if "/" not in allele:
+        return ""
+    got_ref, got_alt = [part.strip().upper() for part in allele.split("/", 1)]
+    if got_ref != ref or got_alt != alt:
+        return ""
+    return hgvs_c_from_vep_transcript(hits, transcript)
+
+
 def _vep_reference_mismatch(resp) -> str:
     if resp is None or getattr(resp, "status_code", 0) != 400:
         return ""
@@ -516,8 +567,22 @@ def _vep_reference_mismatch(resp) -> str:
     return ""
 
 
-def _vep_fetch_first(http_session, queries, query_string):
-    """First HTTP 200 among transcript HGVS queries. A reference-allele 400 stops the list."""
+def _vep_payload_has_coords(resp) -> bool:
+    """HTTP 200 whose first hit has a chromosome and a start."""
+    if resp is None or getattr(resp, "status_code", 0) != 200:
+        return False
+    try:
+        payload = resp.json()
+    except Exception:
+        return False
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        return False
+    row = payload[0]
+    return bool(str(row.get("seq_region_name") or "").strip()) and bool(row.get("start"))
+
+
+def _vep_fetch_walk(http_session, queries, query_string):
+    """Walk one list. A 200 with coordinates wins. A reference-allele 400 stops."""
     last = None
     last_q = ""
     for query in queries or []:
@@ -534,13 +599,71 @@ def _vep_fetch_first(http_session, queries, query_string):
             continue
         last = resp
         last_q = query
-        if getattr(resp, "status_code", 0) == 200:
+        if _vep_payload_has_coords(resp):
             print(f"[vep] anchored {query}")
-            return resp, query
+            return resp, query, False
         if _vep_reference_mismatch(resp):
-            return resp, query
-        print(f"[vep] {query} HTTP {getattr(resp, 'status_code', 0)}; next transcript query")
-    return last, last_q
+            return resp, query, True
+        print(f"[vep] {query} HTTP {getattr(resp, 'status_code', 0)}; next HGVS query")
+    return last, last_q, False
+
+
+def _vep_fetch_first(http_session, queries, query_string):
+    """Transcript HGVS first. ``GENE:c.`` only after every transcript query lacks coordinates."""
+    ordered = list(queries or [])
+    transcript_q = [query for query in ordered if not hgvs_query_is_gene_level(query)]
+    gene_q = [query for query in ordered if hgvs_query_is_gene_level(query)]
+    resp, query, stop = _vep_fetch_walk(http_session, transcript_q, query_string)
+    if stop or _vep_payload_has_coords(resp):
+        return resp, query
+    gene_resp, gene_query, _gene_stop = _vep_fetch_walk(http_session, gene_q, query_string)
+    if gene_resp is not None:
+        return gene_resp, gene_query
+    return resp, query
+
+
+def _apply_vep_hgvs_locus(parsed_data, query, chrom, start, end=None) -> bool:
+    """Write GRCh38 from one VEP HGVS hit.
+
+    A ``GENE:c.`` hit cannot replace a coordinate already anchored on the
+    transcript (versioned NM/ENST, or the UTR-exon geometry of that HGVS).
+    """
+    chrom = str(chrom or "").strip()
+    if not chrom or start in (None, ""):
+        return False
+    if not chrom.startswith("chr"):
+        chrom = "chr" + chrom
+    try:
+        start_i = int(start)
+    except (TypeError, ValueError):
+        return False
+    if start_i <= 0:
+        return False
+    gene_level = hgvs_query_is_gene_level(query)
+    anchor = str(parsed_data.get("grch38_anchor") or "")
+    if gene_level and (
+        parsed_data.get("utr_donor_locus_locked")
+        or parsed_data.get("vep_transcript_locus_ok")
+        or anchor in ("transcript", "intake_exon", "transcript_exon")
+    ):
+        print(f"[vep] ignored gene-level {query}; transcript locus already anchored")
+        return False
+    try:
+        end_i = int(end if end not in (None, "") else start_i)
+    except (TypeError, ValueError):
+        end_i = start_i
+    parsed_data["grch38_chrom"] = chrom
+    parsed_data["grch38_start"] = start_i
+    parsed_data["grch38_end"] = end_i
+    parsed_data["vep_hgvs_query"] = query
+    parsed_data["vep_hgvs_query_used"] = query
+    if gene_level:
+        parsed_data["grch38_anchor"] = "gene"
+        parsed_data["vep_transcript_locus_ok"] = False
+    else:
+        parsed_data["grch38_anchor"] = "transcript"
+        parsed_data["vep_transcript_locus_ok"] = True
+    return True
 
 
 def _invalidate_broad_spliceai_for_new_locus(parsed_data):
@@ -1169,6 +1292,30 @@ def _clinvar_variation_name_score(variation_name, effective_gene, target_transcr
     return score
 
 
+def _uniprot_point_feature_sentence(parsed_data):
+    """Missense/in-frame UniProt line: feature, residue, canonical match, helix or strand."""
+    names = str(parsed_data.get('critical_domain_names') or '').strip()
+    if not names:
+        return ''
+    try:
+        aa = int(parsed_data.get('uniprot_residue') or parsed_data.get('protein_start') or 0)
+    except (TypeError, ValueError):
+        aa = 0
+    note = str(parsed_data.get('uniprot_coordinate_note') or '').strip()
+    structures = [
+        str(item).strip()
+        for item in (parsed_data.get('uniprot_secondary_structure') or [])
+        if str(item).strip()
+    ]
+    head = f"{names} at aa {aa}" if aa > 0 else names
+    if note:
+        head = f"{head} [{note}]"
+    parts = [head, "Overlap: Yes"]
+    if structures:
+        parts.append("Secondary structure: " + "; ".join(structures))
+    return ". ".join(parts)
+
+
 def _append_uniprot_domain_logic_section(sections, parsed_data):
     if not parsed_data.get('uniprot_domain_checked'):
         return
@@ -1181,8 +1328,10 @@ def _append_uniprot_domain_logic_section(sections, parsed_data):
         lost_ds = parsed_data.get('critical_domain_lost_downstream') or []
         ptc_aa = parsed_data.get('uniprot_ptc_aa')
         parts = []
-        if at_ptc:
+        if at_ptc and ptc_aa:
             parts.append(f"overlaps PTC region (Ter ~aa {ptc_aa}): {', '.join(at_ptc)}")
+        elif at_ptc:
+            parts.append(_uniprot_point_feature_sentence(parsed_data) or parsed_data.get('critical_domain_names') or ', '.join(at_ptc))
         if lost_ds:
             prefix = "truncation removes downstream"
             if not at_ptc and ptc_aa:
@@ -2492,6 +2641,18 @@ def _take_unique_allele(row, seen):
     return True
 
 
+def _visible_allele_alias(alias):
+    """Keep one or two transcript spellings. A longer list is the same change repeated."""
+    text = str(alias or "").strip()
+    if not text:
+        return ""
+    body = re.sub(r"(?i)^also\s+", "", text)
+    parts = [part.strip() for part in body.split(";") if part.strip()]
+    if len(parts) <= 2:
+        return text
+    return ""
+
+
 def _format_allele_entries_plain(alleles):
     """Plain-text ClinVar allele lines for logic / copy-paste."""
     out = []
@@ -2508,7 +2669,7 @@ def _format_allele_entries_plain(alleles):
             hgvs = hgvs_c or '?'
         sig = (a.get('significance') or '?').strip()
         vid = (a.get('vid') or '?').strip()
-        alias = str(a.get("alias") or "").strip()
+        alias = _visible_allele_alias(a.get("alias"))
         alias_bit = f"; {alias}" if alias else ""
         out.append(f"{hgvs} — {sig} (ClinVar {vid}){alias_bit}")
     return out
@@ -2535,9 +2696,22 @@ def _format_hgmd_residue_plain(hits):
             if pid.isdigit() and pid not in pmids:
                 pmids.append(pid)
         pmid = f"; PMID {', '.join(pmids)}" if pmids else ""
-        alias = str(hit.get("alias") or "").strip()
+        accs = []
+        raw_acc = hit.get("acc_nums") or hit.get("acc_num") or []
+        if isinstance(raw_acc, str):
+            raw_acc = re.split(r"[,;]", raw_acc)
+        for raw in raw_acc:
+            acc = str(raw or "").strip().upper()
+            if re.fullmatch(r"[A-Z]{2}\d+", acc) and acc not in accs:
+                accs.append(acc)
+        acc = f" {', '.join(accs)}" if accs else ""
+        disease = str(hit.get("disease") or "").strip()
+        if disease.lower() in ("", "nan", "none", "unknown phenotype"):
+            disease = ""
+        disease_bit = f"; {disease}" if disease else ""
+        alias = _visible_allele_alias(hit.get("alias"))
         alias_bit = f"; {alias}" if alias else ""
-        out.append(f"{hgvs} — {tag} (HGMD{pmid}{alias_bit})")
+        out.append(f"{hgvs} — {tag} (HGMD{acc}{disease_bit}{pmid}{alias_bit})")
     return out
 
 
@@ -2662,6 +2836,21 @@ def _append_clingen_logic_section(sections, parsed_data, effective_gene=None):
             body = f"{gene} is curated in ClinGen; no haploinsufficiency score is reported."
     else:
         body = f"{gene} is not in the ClinGen haploinsufficiency list."
+    evidence = parsed_data.get("lof_mechanism_evidence") or {}
+    if evidence:
+        link = str(parsed_data.get("clinvar_gene_truncating_plp_link") or "").strip()
+        count_bit = evidence.get("truncating_plp_count_display") or "unavailable"
+        if link and count_bit != "unavailable":
+            count_bit = (
+                f"<a href='{link}' target='_blank' rel='noopener'>{count_bit}</a>"
+            )
+        body += (
+            f"<br>ClinGen HI: {evidence.get('clingen_hi') or 'unavailable'}."
+            f"<br>Truncating P/LP in gene: {count_bit} ({evidence.get('source_display') or 'unavailable'})"
+            f" | LOF-mechanism support: {evidence.get('support') or 'No'}."
+            f"<br>Disease mechanism after rule: {evidence.get('disease_mechanism') or 'Unknown'}."
+            f"<br>{evidence.get('note') or ''}"
+        )
     sections.append(("ClinGen", body))
 
 
@@ -3101,6 +3290,25 @@ def _missense_same_aa_change(hgvs_p_a, hgvs_p_b):
     return a["ref_1"] == b["ref_1"] and a["alt_1"] == b["alt_1"]
 
 
+def _filter_alleles_to_curated_transcript_frame(alleles, curated_c, curated_p, synonym_c_dots=None):
+    """Drop neighbors whose c. or p. reference does not belong on this transcript.
+
+    A c. index that matches the curated allele, or a known synonym c., is
+    kept only when the reference base matches. A missense at the same protein
+    index with a different reference amino acid is a cross-isoform collision.
+    """
+    from vc_engine.sequence_map import allele_rejected_for_curated_frame
+
+    kept = []
+    for entry in alleles or []:
+        if not isinstance(entry, dict):
+            continue
+        if allele_rejected_for_curated_frame(entry, curated_c, curated_p, synonym_c_dots):
+            continue
+        kept.append(entry)
+    return kept
+
+
 def _cdot_token(raw):
     """c./n./r. token from a bare HGVS or a transcript-qualified ClinVar name."""
     match = re.search(r"([cnr]\.[^\s:;]+)", str(raw or ""), re.I)
@@ -3205,6 +3413,9 @@ def _hgmd_allele_record(hit, frame_p):
     alias = str(hit.get("alias") or "").strip()
     if alias:
         row["alias"] = alias
+    accs = [str(acc).strip() for acc in (hit.get("acc_nums") or []) if str(acc).strip()]
+    if accs:
+        row["acc_nums"] = accs
     return row
 
 
@@ -3795,16 +4006,26 @@ def _clinvar_hit_protein_on_user_transcript(hit, strict_tx_base):
     return pos, hgvs_p, hgvs_c
 
 
+def _plp_transcript_coding_query(gene, tx_base):
+    """P/LP query for one curated NM.
+
+    A gene-symbol clause alone misses records MyVariant files under an overlapping
+    locus (SOX2 variants are often indexed as SOX2-OT) even when the coding HGVS
+    names the curated transcript.
+    """
+    return (
+        f"(clinvar.gene.symbol:{gene} OR clinvar.hgvs.coding:*{tx_base}*) AND "
+        f"(clinvar.rcv.clinical_significance:pathogenic OR "
+        f'clinvar.rcv.clinical_significance:"likely pathogenic")'
+    )
+
+
 def _fetch_myvariant_plp_hits_on_transcript_coding(http_session, gene, tx_base):
     """P/LP ClinVar hits whose coding HGVS names include the user's NM."""
     if not (gene and tx_base):
         return []
     try:
-        q = (
-            f"clinvar.gene.symbol:{gene} AND clinvar.hgvs.coding:*{tx_base}* AND "
-            f"(clinvar.rcv.clinical_significance:pathogenic OR "
-            f'clinvar.rcv.clinical_significance:"likely pathogenic")'
-        )
+        q = _plp_transcript_coding_query(gene, tx_base)
         url = (
             f"https://myvariant.info/v1/query?q={q}"
             f"&fields={_MYVARIANT_LOCAL_ALLELE_FIELDS}&size=1000"
@@ -4520,27 +4741,29 @@ def _build_coding_inframe_indel_outcome(parsed_data):
 
 def _reconcile_grch38_coords_via_vep_hgvs(parsed_data, http_session, target_transcript, c_dot, effective_gene):
     """
-    Anchor GRCh38 coordinates on Ensembl VEP for the requested HGVS transcript.
+    Anchor GRCh38 on VEP HGVS: versioned accession, then version probes,
+    then ENST, then GENE:c. last.
 
-    Tries the versioned accession, then the versionless accession, then ENST.
-    A gene-level ``GENE:c.`` query is not used when the user named NM_/NR_/ENST:
-    that locus can belong to a different isoform. If this correction moves a
-    locus that Broad already scored, those SpliceAI fields are cleared so the
-    next ping uses the transcript-anchored coordinate.
+    A gene-level hit does not replace a transcript-anchored coordinate, and a
+    UTR-donor lock (intake genomic matching the exon that ends at c.-N) is
+    left in place. A moved locus clears Broad SpliceAI so the next ping uses
+    the transcript coordinate.
     """
     if not (c_dot or '').strip():
         return False
+    if parsed_data.get('utr_donor_locus_locked'):
+        return True
     tx = (
-        parsed_data.get('target_transcript_raw')
+        parsed_data.get('transcript_hgvs_id')
+        or parsed_data.get('target_transcript_raw')
         or target_transcript
         or ''
     ).strip()
     gene = (effective_gene or parsed_data.get('gene_symbol') or parsed_data.get('gene') or '').strip()
-    requested = _is_transcript_accession(tx)
     queries = vep_hgvs_attempt_list(
         tx,
         c_dot,
-        "" if requested else gene,
+        gene,
         parsed_data.get('ensembl_transcript_id') or '',
     )
     if not queries:
@@ -4549,18 +4772,10 @@ def _reconcile_grch38_coords_via_vep_hgvs(parsed_data, http_session, target_tran
         vresp, hgvs_q = _vep_fetch_first(
             http_session, queries, "content-type=application/json&vcf_string=1"
         )
-        if vresp is None or getattr(vresp, 'status_code', 0) != 200:
+        if not _vep_payload_has_coords(vresp):
             return False
         payload = vresp.json()
-        if not payload:
-            return False
         v0 = payload[0]
-        v_chrom = str(v0.get('seq_region_name') or '').strip()
-        v_start = v0.get('start')
-        if not v_chrom or not v_start:
-            return False
-        if not v_chrom.startswith('chr'):
-            v_chrom = 'chr' + v_chrom
         try:
             cur_start = int(parsed_data.get('grch38_start') or 0)
         except (TypeError, ValueError):
@@ -4568,15 +4783,17 @@ def _reconcile_grch38_coords_via_vep_hgvs(parsed_data, http_session, target_tran
         cur_chrom = str(parsed_data.get('grch38_chrom') or '')
         cur_ref = str(parsed_data.get('ref') or '')
         cur_alt = str(parsed_data.get('alt') or '')
-        vep_start = int(v_start)
-        parsed_data['grch38_chrom'] = v_chrom
-        parsed_data['grch38_start'] = vep_start
-        parsed_data['grch38_end'] = v0.get('end', vep_start)
-        parsed_data['vep_hgvs_query'] = hgvs_q
-        parsed_data['vep_transcript_locus_ok'] = True
+        if not _apply_vep_hgvs_locus(
+            parsed_data, hgvs_q, v0.get('seq_region_name'), v0.get('start'), v0.get('end'),
+        ):
+            return bool(parsed_data.get('vep_transcript_locus_ok') or parsed_data.get('utr_donor_locus_locked'))
+        v_chrom = parsed_data.get('grch38_chrom')
+        vep_start = parsed_data.get('grch38_start')
         _vep_vcf = v0.get('vcf_string')
-        if _vep_vcf:
+        if _vep_vcf and not hgvs_query_is_gene_level(hgvs_q):
             parsed_data['vep_vcf_string'] = _vep_vcf
+        elif hgvs_query_is_gene_level(hgvs_q):
+            parsed_data.pop('vep_vcf_string', None)
         _ale = str(v0.get('allele_string') or '')
         if '/' in _ale:
             _ra, _aa = _ale.split('/')[:2]
@@ -5260,6 +5477,7 @@ def analyze_variant():
             "c_dot": c_dot,
             "transcript": target_transcript or "",
             "target_transcript_raw": target_transcript_raw or target_transcript or "",
+            "transcript_hgvs_id": target_transcript_raw or target_transcript or "",
             "hgvs_dna_kind": hgvs_dna_kind,
             "noncoding_track": noncoding_track,
             "consequence": "unknown",
@@ -5286,6 +5504,14 @@ def analyze_variant():
             "inframe_coding_outcome": None,
             "intake_hgvs_p": intake_hgvs_p,
         }
+        _intake_genomic = data.get("genomic") if isinstance(data.get("genomic"), dict) else None
+        if _intake_genomic:
+            parsed_data["intake_genomic"] = {
+                "chrom": _intake_genomic.get("chrom") or _intake_genomic.get("chromosome") or "",
+                "pos": _intake_genomic.get("pos") or _intake_genomic.get("position"),
+                "ref": _intake_genomic.get("ref") or _intake_genomic.get("referenceAllele") or "",
+                "alt": _intake_genomic.get("alt") or _intake_genomic.get("alternateAllele") or "",
+            }
         if intake_hgvs_p:
             # Seed early so allelic ClinVar scoring can use the named p.; may be refined later.
             _p_seed = intake_hgvs_p if intake_hgvs_p.lower().startswith("p.") else f"p.{intake_hgvs_p}"
@@ -5469,6 +5695,8 @@ def analyze_variant():
                     elif 'missense' in raw_effect:
                         parsed_data['consequence'] = 'missense'
                         parsed_data['nmd_escape_truncation_fraction'] = 0.0
+                        if 'splice_region' in raw_effect:
+                            parsed_data['also_splice_region'] = True
                     elif 'splice_donor' in raw_effect or 'splice_acceptor' in raw_effect:
                         parsed_data['consequence'] = raw_effect
                     elif 'splice_region' in raw_effect:
@@ -5587,14 +5815,15 @@ def analyze_variant():
             parsed_data['pangolin_dp_sl'] = ""
         
             try:
-                # Versioned NM → versionless NM → ENST. Never GENE:c. for a
-                # requested accession: that locus can be a different isoform.
-                _tx_raw_vep = target_transcript_raw or target_transcript
+                # Versioned NM, else .2/.1/.3/.4/.5, then ENST, then GENE:c. last.
+                # The versionless base is for MyVariant only. A GENE:c. hit must
+                # not replace a transcript-anchored coordinate.
+                _tx_raw_vep = parsed_data.get('transcript_hgvs_id') or target_transcript_raw or target_transcript
                 _tx_required = _is_transcript_accession(_tx_raw_vep)
                 _vep_queries = vep_hgvs_attempt_list(
                     _tx_raw_vep,
                     c_dot,
-                    "" if _tx_required else effective_gene,
+                    effective_gene,
                     parsed_data.get('ensembl_transcript_id') or mapped_enst or '',
                 )
                 vep_response, hgvs_target = _vep_fetch_first(
@@ -5604,8 +5833,33 @@ def analyze_variant():
                 )
                 _mismatch = _vep_reference_mismatch(vep_response)
                 if _mismatch:
+                    _realigned = _hgvs_c_from_genomic_allele(
+                        http_session,
+                        data.get("genomic"),
+                        _tx_raw_vep or target_transcript,
+                    )
+                    _realigned = _normalize_dna_hgvs_prefix(_realigned)
+                    if _realigned and _realigned.lower() != (c_dot or "").lower():
+                        parsed_data["submitted_hgvs_c"] = c_dot
+                        parsed_data["hgvs_realigned_from_genomic"] = True
+                        c_dot = _realigned
+                        parsed_data["c_dot"] = c_dot
+                        print(f"[vep] stale HGVS realigned to {c_dot} from the genomic allele")
+                        _vep_queries = vep_hgvs_attempt_list(
+                            _tx_raw_vep,
+                            c_dot,
+                            effective_gene,
+                            parsed_data.get('ensembl_transcript_id') or mapped_enst or '',
+                        )
+                        vep_response, hgvs_target = _vep_fetch_first(
+                            http_session,
+                            _vep_queries,
+                            "NMD=1&Protein=1&hgvs=1&refseq=1&mane=1&canonical=1&numbers=1&vcf_string=1",
+                        )
+                        _mismatch = _vep_reference_mismatch(vep_response)
+                if _mismatch:
                     return jsonify({"error": f"Invalid Variant Reference: {_mismatch}"}), 400
-                if (vep_response is None or vep_response.status_code != 200) and _tx_required:
+                if _tx_required and not _vep_payload_has_coords(vep_response):
                     _status = getattr(vep_response, 'status_code', 0) or 503
                     _body = ""
                     try:
@@ -5614,9 +5868,8 @@ def analyze_variant():
                         _body = ""
                     return jsonify({
                         "error": (
-                            f"Ensembl VEP failed for {hgvs_target or _tx_raw_vep}:{c_dot} "
-                            f"(HTTP {_status}). {_body} "
-                            "Gene-level HGVS was not used, because it can place a different isoform."
+                            f"Ensembl VEP failed for {_tx_raw_vep}:{c_dot} "
+                            f"(HTTP {_status}). {_body}"
                         )
                     }), 502
 
@@ -5630,14 +5883,22 @@ def analyze_variant():
                     print(f"DEBUG: VEP HTTP {vep_response.status_code}: {err_body}", flush=True)
 
                 if vep_response is not None and vep_response.status_code == 200:
-                    parsed_data['vep_hgvs_query'] = hgvs_target
-                    parsed_data['vep_transcript_locus_ok'] = True
                     vep_data = vep_response.json()
+                    _gene_vep_hit = hgvs_query_is_gene_level(hgvs_target)
                     if vep_data and len(vep_data) > 0:
-                        parsed_data['grch38_chrom'] = vep_data[0].get('seq_region_name', '')
-                        if not parsed_data['grch38_chrom'].startswith('chr'): parsed_data['grch38_chrom'] = 'chr' + parsed_data['grch38_chrom']
-                        parsed_data['grch38_start'] = vep_data[0].get('start')
-                        parsed_data['grch38_end'] = vep_data[0].get('end')
+                        _apply_vep_hgvs_locus(
+                            parsed_data,
+                            hgvs_target,
+                            vep_data[0].get('seq_region_name'),
+                            vep_data[0].get('start'),
+                            vep_data[0].get('end'),
+                        )
+                        if _gene_vep_hit:
+                            # Cross-isoform synonyms and the gene VCF belong to
+                            # the other locus. Do not score SpliceAI from them.
+                            parsed_data.pop('vep_vcf_string', None)
+                            vep_data = []
+                    if vep_data and len(vep_data) > 0:
                         try:
                             _vep_ale = str(vep_data[0].get('allele_string', '') or '')
                             if '/' in _vep_ale:
@@ -5978,6 +6239,8 @@ def analyze_variant():
                             consequence = 'start_lost'
                         elif 'missense' in vep_cons:
                             consequence = 'missense'
+                            if 'splice_region' in vep_cons:
+                                parsed_data['also_splice_region'] = True
                         elif 'splice_donor' in vep_cons or 'splice_acceptor' in vep_cons:
                             consequence = vep_cons
                         elif 'splice_region' in vep_cons:
@@ -6351,19 +6614,27 @@ def analyze_variant():
                 parsed_data['spliceai_emg_ds_snapshot'] = emg_ds_snap
                 _apply_emg_spliceai_ds_only(parsed_data, emg_sai)
                 print("DEBUG: SpliceAI DS staged from EMG paste — querying Broad for authoritative Δbp")
-        _tx_raw_sai = target_transcript_raw or target_transcript
+        _tx_raw_sai = (
+            parsed_data.get('transcript_hgvs_id')
+            or target_transcript_raw
+            or target_transcript
+        )
         _tx_required_sai = _is_transcript_accession(_tx_raw_sai)
-        if _tx_required_sai:
+        if re.search(r'c\.-\d+\+', str(c_dot or ''), re.I):
+            _ensure_coding_exons_for_splice_viz(parsed_data, http_session)
+            _lock_pre_atg_utr_donor_locus(parsed_data)
+        if _tx_required_sai and not parsed_data.get('utr_donor_locus_locked'):
             # Runs even after an earlier Broad ping. A moved locus clears spliceai_fetched.
-            if _reconcile_grch38_coords_via_vep_hgvs(
+            _reconcile_grch38_coords_via_vep_hgvs(
                 parsed_data, http_session, _tx_raw_sai, c_dot, effective_gene,
+            )
+            if (
+                not parsed_data.get('vep_transcript_locus_ok')
+                and not parsed_data.get('grch38_start')
             ):
-                parsed_data['vep_transcript_locus_ok'] = True
-            elif not parsed_data.get('vep_transcript_locus_ok'):
                 return jsonify({
                     "error": (
-                        f"Ensembl VEP could not anchor {_tx_raw_sai}:{c_dot}. "
-                        "Gene-level HGVS was not used, because it can place a different isoform."
+                        f"Ensembl VEP could not anchor {_tx_raw_sai}:{c_dot}."
                     )
                 }), 502
         if not parsed_data.get('spliceai_fetched', False):
@@ -6371,9 +6642,13 @@ def analyze_variant():
                 import re
                 spliceai_fmt = None
                 vep_anchored = bool(
-                    parsed_data.get('vep_transcript_locus_ok')
-                    and parsed_data.get('grch38_chrom')
+                    parsed_data.get('grch38_chrom')
                     and parsed_data.get('grch38_start')
+                    and (
+                        parsed_data.get('vep_transcript_locus_ok')
+                        or parsed_data.get('utr_donor_locus_locked')
+                        or parsed_data.get('grch38_anchor') == 'gene'
+                    )
                 )
                 if (
                     not vep_anchored
@@ -6399,6 +6674,9 @@ def analyze_variant():
                     )
                     if not spliceai_fmt:
                         spliceai_fmt = f'{chrom}-{pos}-{ref}-{alt}'
+                    parsed_data['spliceai_query_variant'] = re.sub(
+                        r'(?i)^chr', '', str(spliceai_fmt)
+                    )
                     print(f"DEBUG: Pinging SpliceAI+Pangolin Broad API (VEP HGVS anchor) -> {spliceai_fmt}")
                     sai_resp, pan_resp = _fetch_broad_spliceai_and_pangolin(
                         http_session, spliceai_fmt, timeout=30
@@ -6544,9 +6822,9 @@ def analyze_variant():
 
         # Pangolin fallback if the parallel Broad pair above did not run / failed.
         pangolin_fmt = spliceai_fmt
-        if not pangolin_fmt and target_transcript and str(target_transcript).upper().startswith(("NM_", "NR_")):
+        if not pangolin_fmt and _tx_raw_sai and _is_transcript_accession(_tx_raw_sai):
             _reconcile_grch38_coords_via_vep_hgvs(
-                parsed_data, http_session, target_transcript, c_dot, effective_gene,
+                parsed_data, http_session, _tx_raw_sai, c_dot, effective_gene,
             )
             if parsed_data.get('grch38_chrom') and parsed_data.get('grch38_start'):
                 _chrom = parsed_data['grch38_chrom']
@@ -6606,6 +6884,13 @@ def analyze_variant():
             or ('intron' in current_cons_splice and _intron_splice_hgvs)
             or _coding_loss_skip
         )
+        if (
+            _splice_structural_ctx
+            and not _coding_loss_skip
+            and not _structural_exon_skip_allowed(parsed_data, c_dot)
+        ):
+            parsed_data['splice_skip_withheld_no_predictor'] = True
+            _splice_structural_ctx = False
         if _splice_structural_ctx:
             enst_id = parsed_data.get('ensembl_transcript_id')
             cds_pos = parsed_data.get('snpeff_cds_pos')
@@ -7413,6 +7698,7 @@ def analyze_variant():
         # original-frame Met. Runs after start-loss suppression so that pop does
         # not erase this Met, and before the upstream P/LP scan.
         _apply_early_oof_exon_skip_next_met(parsed_data, http_session)
+        _apply_initiator_exon_skip_start_loss(parsed_data, http_session)
 
         # --- NCBI E-Utilities Rescue Hooks (ClinVar) ---
         _ensure_derived_hgvs_p_for_inframe(parsed_data, http_session, c_dot)
@@ -7921,7 +8207,13 @@ def analyze_variant():
                 _frac = float(_sfl)
             except (TypeError, ValueError):
                 _frac = None
-            if _frac is not None:
+            if _frac is not None and parsed_data.get('initiator_exon_skip'):
+                logic_sentence = parsed_data.get('initiator_exon_skip_sop') or ''
+                parsed_data['splice_pvs1_logic_sentence'] = logic_sentence
+                if logic_sentence and logic_sentence not in _spfm:
+                    sep = '<br><br>' if _spfm and not _spfm.endswith(('<br>', '<br><br>')) else ''
+                    parsed_data['splice_frame_math'] = _spfm + sep + logic_sentence
+            elif _frac is not None:
                 pct_lbl = f"{_frac * 100:.1f}%"
                 plp_hit_n = len(parsed_data.get('skipped_exon_pathogenic_hits') or [])
                 plp_checked = bool(parsed_data.get('skipped_exon_plp_checked'))
@@ -8328,6 +8620,11 @@ def analyze_variant():
             parsed_data['has_clingen'] = False
             parsed_data['clingen_haplo_score'] = 'N/A'
         apply_clingen_disease_mechanism(parsed_data)
+        from vc_engine.clinvar import attach_gene_truncating_plp_count
+        attach_gene_truncating_plp_count(
+            parsed_data, http_session, _clinvar_vcf(), clingen_gene,
+        )
+        apply_lof_mechanism_from_truncating_plp(parsed_data)
         if parsed_data.get('disease_mechanism') == 'LOF' and (
             parsed_data.get('disease_mechanism_citation') == 'ClinGen haploinsufficiency score 3'
         ):
@@ -8347,6 +8644,28 @@ def analyze_variant():
                 gene_summary = gene_summary.replace(
                     "Mechanism treated as <b>Unknown</b> for PVS1.",
                     "Mechanism set to <b>LOF</b> from ClinGen haploinsufficiency score 3.",
+                )
+            else:
+                gene_summary += mech_line
+        elif parsed_data.get('disease_mechanism') == 'LOF' and (
+            parsed_data.get('disease_mechanism_citation') == 'ClinVar truncating P/LP (ClinGen HI is not 3)'
+        ):
+            cite_html = (
+                " <span style='font-size: 0.85em; color: #9ca3af; font-style: italic;'>"
+                "(Source: other ClinVar truncating P/LP variants; ClinGen HI is not 3)</span>"
+            )
+            mech_line = f"<br><b>Disease Mechanism:</b> LOF{cite_html}"
+            if "Disease Mechanism:" in gene_summary:
+                gene_summary = re.sub(
+                    r"<br><b>Disease Mechanism:</b>.*",
+                    mech_line,
+                    gene_summary,
+                    count=1,
+                )
+            elif "Mechanism treated as" in gene_summary:
+                gene_summary = gene_summary.replace(
+                    "Mechanism treated as <b>Unknown</b> for PVS1.",
+                    "Mechanism set to <b>LOF</b> from other ClinVar truncating P/LP variants.",
                 )
             else:
                 gene_summary += mech_line
@@ -8868,6 +9187,7 @@ def analyze_variant():
             sync_truncation_fraction_from_ptc(parsed_data)
             # Wins over the C-terminal PTC / exon-span sync just above.
             _apply_early_oof_exon_skip_next_met(parsed_data, http_session)
+            _apply_initiator_exon_skip_start_loss(parsed_data, http_session)
             _restore_coding_indel_frameshift_readout(parsed_data)
         except Exception as _nmd_backfill_err:
             print(f"[nmd/ptc backfill] {_nmd_backfill_err}")
@@ -9236,6 +9556,37 @@ def analyze_variant():
             parsed_data['splice_viz'] = {
                 'eligible': False,
                 'reason': f'Splice exon map build failed: {_svis_err}',
+            }
+
+        _synonym_c_dots = _synonym_c_dots_for_allelic_search(
+            parsed_data.get("refseq_nm_synonyms") or [],
+            parsed_data.get("c_dot") or "",
+            parsed_data.get("hgvs_p") or "",
+        )
+        for _allele_key in (
+            "hgmd_nucleotide_alternates",
+            "hgmd_amino_acid_alternates",
+            "alternate_alleles",
+            "same_protein_position_alleles",
+            "pm5_local_alleles",
+        ):
+            parsed_data[_allele_key] = _filter_alleles_to_curated_transcript_frame(
+                parsed_data.get(_allele_key) or [],
+                parsed_data.get("c_dot") or "",
+                parsed_data.get("hgvs_p") or "",
+                synonym_c_dots=_synonym_c_dots,
+            )
+        _apply_exonic_edge_splice_region_note(parsed_data)
+        try:
+            from vc_engine.sequence_map import build_sequence_map_viz
+            parsed_data["sequence_map_viz"] = build_sequence_map_viz(
+                parsed_data, synonym_c_dots=_synonym_c_dots,
+            )
+        except Exception as _seqmap_err:
+            print(f"sequence_map_viz build: {_seqmap_err}")
+            parsed_data["sequence_map_viz"] = {
+                "eligible": False,
+                "reason": f"Sequence map build failed: {_seqmap_err}",
             }
 
         try:

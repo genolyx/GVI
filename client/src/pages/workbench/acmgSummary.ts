@@ -121,13 +121,23 @@ function downstreamEvidenceSentence(parsed: Parsed): string | null {
   return `NMD is not predicted and ${pct(lost)} of the protein is removed, which is under 10%. PVS1 uses ${n} downstream pathogenic or likely pathogenic variant${n === 1 ? "" : "s"}${split}.`;
 }
 
+/** In-frame exon skip stores its loss on splice_fraction_lost. NMD truncation is 0 when there is no premature stop. */
+function reportedProteinLoss(parsed: Parsed): number | null {
+  const splice = num(parsed.splice_fraction_lost);
+  const trunc = num(parsed.nmd_escape_truncation_fraction);
+  if (parsed.splice_is_in_frame === true && splice != null && splice > 0) return splice;
+  if (trunc != null && trunc > 0) return trunc;
+  if (splice != null && splice > 0) return splice;
+  return null;
+}
+
 function lossOfFunctionSentence(doc: CurationDocument, parsed: Parsed): string | null {
   const site = spliceSite(doc.variant.consequence);
   const where = exonPhrase(doc);
   const inFrame = parsed.splice_is_in_frame === true;
   const outOfFrame = parsed.splice_is_in_frame === false;
   const protein = text(parsed.exon_skip_predicted_hgvs_p) || text(parsed.hgvs_p) || doc.variant.hgvsP;
-  const lost = num(parsed.nmd_escape_truncation_fraction) ?? num(parsed.splice_fraction_lost);
+  const lost = reportedProteinLoss(parsed);
   const nmd = parsed.nmd_escape === true ? "NMD is not predicted" : parsed.nmd_escape === false ? "NMD is expected" : null;
   const splice = topSplice(doc.scores);
   const spliceBit = splice && splice.value >= 0.2 ? `SpliceAI ${splice.name} ${splice.value.toFixed(2)}` : null;

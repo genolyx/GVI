@@ -111,6 +111,7 @@ def analyze(
     clinical_notes: str = "",
     engine_version: str = "v11",
     run_literature: bool = True,
+    genomic: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run one curation analysis.
 
@@ -125,6 +126,8 @@ def analyze(
         "hgvs_p": (hgvs_p or "").strip(),
         "clinical_notes": (clinical_notes or "").strip(),
     }
+    if genomic and genomic.get("chrom") and genomic.get("pos"):
+        payload["genomic"] = genomic
 
     started = time.monotonic()
     # Serialised because the engine's module-level state is not thread-safe.

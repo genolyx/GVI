@@ -215,13 +215,24 @@
     return '';
   }
 
+  function visibleAlias(alias) {
+    // One HGMD/ClinVar change is shifted onto every RefSeq numbering. Two
+    // spellings can both be shown. A longer list is the same variant again.
+    const text = String(alias || '').trim();
+    if (!text) return '';
+    const parts = text.replace(/^also\s+/i, '').split(';').map((part) => part.trim()).filter(Boolean);
+    if (parts.length <= 2) return text;
+    return '';
+  }
+
   function alleleBit(cdot, protein, sig, id, alias) {
     let hgvs = cdot ? esc(cdot) : '';
     if (protein && protein !== cdot) hgvs += (hgvs ? ' / ' : '') + esc(protein);
     let bit = hgvs;
     if (sig) bit += (bit ? ': ' : '') + esc(sig);
     if (id) bit += (bit ? ' ' : '') + '(ClinVar ' + clinvarAnchor(id) + ')';
-    if (alias) bit += (bit ? ' ' : '') + esc(alias);
+    const shownAlias = visibleAlias(alias);
+    if (shownAlias) bit += (bit ? ' ' : '') + esc(shownAlias);
     return bit.trim();
   }
 
@@ -244,6 +255,23 @@
       bits.push(alleleBit(cdot, protein, sig, String(row.vid || '').trim(), String(row.alias || '').trim()));
     });
     return bits;
+  }
+
+  function hgmdDisease(row) {
+    const text = String((row && row.disease) || '').trim();
+    if (!text || /^(nan|none|unknown phenotype)$/i.test(text)) return '';
+    return text;
+  }
+
+  function hgmdAccList(row) {
+    const raw = row && (row.acc_nums || row.acc_num) || [];
+    const items = Array.isArray(raw) ? raw : String(raw).split(/[;,]/);
+    const out = [];
+    items.forEach((item) => {
+      const acc = String(item || '').trim().toUpperCase();
+      if (/^[A-Z]{2}\d+$/.test(acc) && out.indexOf(acc) < 0) out.push(acc);
+    });
+    return out;
   }
 
   function hgmdBits(rows, seen) {
@@ -269,8 +297,11 @@
       const pmidHtml = pmids.map((id) => (
         '<a href="https://pubmed.ncbi.nlm.nih.gov/' + encodeURIComponent(id) + '/" target="_blank" rel="noopener">PMID ' + esc(id) + '</a>'
       )).join(', ');
-      const alias = String(row.alias || '').trim();
-      bits.push(hgvs + ': ' + esc(tag) + ' (HGMD' + (pmidHtml ? ', ' + pmidHtml : '') + ')' + (alias ? ' ' + esc(alias) : ''));
+      const alias = visibleAlias(row.alias);
+      const acc = hgmdAccList(row).join(', ');
+      const disease = hgmdDisease(row);
+      const hgmdName = acc ? 'HGMD ' + esc(acc) : 'HGMD';
+      bits.push(hgvs + ': ' + esc(tag) + ' (' + hgmdName + (disease ? ', ' + esc(disease) : '') + (pmidHtml ? ', ' + pmidHtml : '') + ')' + (alias ? ' ' + esc(alias) : ''));
     });
     return bits;
   }
@@ -315,6 +346,7 @@
       }
       const labeled = line.match(/^(Same nucleotide|Same amino acid(?: change| position)?|Nearby residue[^:]*):\s*(.*)$/i);
       if (!labeled) {
+        if (/^Also reported as\b/i.test(line)) return;
         if (line.length < 180 && !/\[VID:|ClinVar\s+\d+/.test(line)) kept.push(line);
         return;
       }
@@ -347,7 +379,7 @@
     function placeHgmdLine(title, rows, before) {
       const bits = hgmdBits(rows);
       if (!bits.length) return;
-      if (kept.some((line) => line.toLowerCase().indexOf(title.toLowerCase() + ':') === 0)) return;
+      if (kept.some((line) => line.toLowerCase().indexOf(title.toLowerCase()) === 0)) return;
       let at = kept.length;
       for (let i = 0; i < before.length; i += 1) {
         const idx = kept.findIndex((line) => before[i].test(line));
@@ -536,11 +568,11 @@
       ? [...doc.querySelectorAll('li')]
       : [...doc.querySelectorAll('.logic-evidence-item, .logic-evidence-lead')];
     const items = nodes.map((li) => {
-      const strong = li.querySelector('strong');
+      const bold = li.querySelector('strong, b');
       let label = '';
-      if (strong) {
-        label = strong.textContent.replace(/:\s*$/, '').trim();
-        strong.remove();
+      if (bold && bold.parentElement && bold.parentElement.firstChild === bold) {
+        label = bold.textContent.replace(/:\s*$/, '').trim();
+        bold.remove();
       }
       if (li.classList && li.classList.contains('logic-evidence-lead')) {
         return { label: 'The Variant', body: li.innerHTML.trim() };
@@ -548,7 +580,10 @@
       const labeled = li.querySelector('.logic-evidence-label');
       const boxed = li.querySelector('.logic-evidence-body');
       if (labeled && boxed) {
-        return { label: labeled.textContent.trim(), body: boxed.innerHTML.trim() };
+        return { label: labeled.textContent.trim() || label, body: boxed.innerHTML.trim() };
+      }
+      if (boxed) {
+        return { label, body: boxed.innerHTML.trim() };
       }
       let body = li.innerHTML.replace(/^[\s:]+/, '').trim();
       if (!label && /^<a[^>]*>\s*UniProt\s*<\/a>\s*:/i.test(body)) {
@@ -577,7 +612,7 @@
       if (label === 'ClinVar' || label === 'Allelic context') return 2;
       if (label === 'UniProt' || label === 'MetaDome' || label === 'MetaDome tolerance') return 3;
       if (label === 'Truncation & NMD') return 4;
-      if (label === 'Splice products' || label === 'Computational splicing (SpliceAI)') return 5;
+      if (label === 'Splice' || label === 'Exon-edge base' || label === 'Splice products' || label === 'Computational splicing (SpliceAI)') return 5;
       if (label === 'Clinical context' || label === 'Hotspot') return 6;
       return 7;
     };
@@ -628,7 +663,9 @@
         body = summarizeClinVarBody(body, variantName, pd);
         if (!evidenceText(body)) return '';
       }
-      if (label === 'Splice products' || label === 'Computational splicing (SpliceAI)') {
+      if (label === 'Exon-edge base') {
+        label = 'Splice';
+      } else if (label === 'Splice products' || label === 'Computational splicing (SpliceAI)') {
         label = 'Splice';
         const iso = isoformSummaryHtml(pd);
         if (iso && !/Isoform summary/i.test(body)) body = iso + '<br><br>' + body;
@@ -646,7 +683,7 @@
       }
       if (label === 'UniProt') {
         body = evidenceText(body).replace(/\s+/g, ' ');
-        if (body.length > 220) body = body.slice(0, 200).trim() + '…';
+        if (body.length > 480) body = body.slice(0, 460).trim() + '…';
       }
       body = stripEndPeriods(body);
       if (label === 'The Variant') {
@@ -720,12 +757,28 @@
     return Number.isFinite(n) ? n : null;
   }
 
+  function truncatingPlpPillBit(pd) {
+    const ev = pd && pd.lof_mechanism_evidence;
+    if (!ev || typeof ev !== 'object') return '';
+    const count = ev.truncating_plp_count_display
+      || (ev.truncating_plp_count == null ? 'unavailable' : String(ev.truncating_plp_count));
+    const source = String(ev.source_display || '').trim();
+    const support = String(ev.support || 'No').trim() || 'No';
+    const link = String((pd && pd.clinvar_gene_truncating_plp_link) || '').trim();
+    const countHtml = (link && count !== 'unavailable')
+      ? '<a href="' + esc(link) + '" target="_blank" rel="noopener" style="color:inherit; text-decoration:underline;">' + esc(String(count)) + '</a>'
+      : esc(String(count));
+    const sourceBit = source && source !== 'unavailable' ? ' (' + esc(source) + ')' : '';
+    return ' · Truncating P/LP: <strong>' + countHtml + sourceBit + '</strong> · LOF support: <strong>' + esc(support) + '</strong>';
+  }
+
   function buildClinGenPill(pd) {
     const link = pd.clingen_link || '';
+    const truncBit = truncatingPlpPillBit(pd);
     if (!pd.has_clingen || !link) {
       return (
         '<span class="data-pill" style="border-color: rgba(255,255,255,0.2); background: rgba(255, 255, 255, 0.05); color: #e2e8f0;">' +
-        'ClinGen Curation: <strong>N/A</strong></span>'
+        'ClinGen Curation: <strong>N/A</strong>' + truncBit + '</span>'
       );
     }
     const viewLink =
@@ -734,9 +787,9 @@
       '<span class="data-pill" style="border-color: #60a5fa; background: rgba(59, 130, 246, 0.1); color: #60a5fa;">ClinGen Curation: <strong>';
     if (clingenHaploScorePresent(pd.clingen_haplo_score)) {
       const lof = clingenHaploScoreInt(pd.clingen_haplo_score) === 3 ? ' · LOF' : '';
-      return pillOpen + 'Haplo Score ' + esc(pd.clingen_haplo_score) + lof + ' (' + viewLink + ')</strong></span>';
+      return pillOpen + 'Haplo Score ' + esc(pd.clingen_haplo_score) + lof + ' (' + viewLink + ')</strong>' + truncBit + '</span>';
     }
-    return pillOpen + 'Curated gene (' + viewLink + ')</strong></span>';
+    return pillOpen + 'Curated gene (' + viewLink + ')</strong>' + truncBit + '</span>';
   }
 
   function buildNoncodingCurationHtml(pd) {
@@ -1674,7 +1727,7 @@ let altPill = '';
 let ps1Pill = '';
 let pm5LocalPill = '';
 let hotspotPill = '';
-if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link || res.parsed_data.hgmd_c_allele_search_link || res.parsed_data.hgmd_p_allele_search_link) {
+if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link || res.parsed_data.hgmd_c_allele_search_link || res.parsed_data.hgmd_p_allele_search_link || (res.parsed_data.regional_hotspot && res.parsed_data.regional_hotspot.length)) {
     let fullTheoretical = "None found.";
     let search_c = res.parsed_data.c_allele_search_link || '#';
     let search_p = res.parsed_data.p_allele_search_link || '#';
@@ -1770,9 +1823,10 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
     function _alleleLabel(a) {
         const c = (a.display_hgvs_c || a.hgvs_c || '');
         const p = (a.display_hgvs_p || a.hgvs_p || a.amino || '');
-        const alias = a.alias ? ` ${a.alias}` : '';
-        if (p && c && c !== p) return `${c} (${p})${alias}`;
-        return (p || c || '?') + alias;
+        const alias = visibleAlias(a.alias);
+        const aliasText = alias ? ` ${alias}` : '';
+        if (p && c && c !== p) return `${c} (${p})${aliasText}`;
+        return (p || c || '?') + aliasText;
     }
 
     if (res.parsed_data.same_protein_position_alleles && res.parsed_data.same_protein_position_alleles.length > 0) {
@@ -1846,7 +1900,11 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
     if (pm5Alleles.length > 0 || hgmdSameAa.length > 0) {
         let totalPM5 = pm5Alleles.length + hgmdSameAa.length;
         let hsText = pm5Alleles.map(a => `${_alleleLabel(a)} (${a.significance}) [ClinVar Variation ID: ${a.vid || '?'}]`).join(', ');
-        const hgmdPlainAa = hgmdSameAa.map(a => `${a.display_hgvs_c || a.hgvs_c}${(a.display_hgvs_p || a.amino) ? ` (${a.display_hgvs_p || a.amino})` : ''} (HGMD ${a.tag || 'DM'})${pmidIds(a.pmids).length ? ` [PMID: ${pmidIds(a.pmids).join('] [PMID: ')}]` : ''}${a.alias ? ` ${a.alias}` : ''}`).join(', ');
+        const hgmdPlainAa = hgmdSameAa.map(a => {
+            const acc = hgmdAccList(a).join(', ');
+            const disease = hgmdDisease(a);
+            return `${a.display_hgvs_c || a.hgvs_c}${(a.display_hgvs_p || a.amino) ? ` (${a.display_hgvs_p || a.amino})` : ''} (HGMD ${acc ? acc + ' ' : ''}${a.tag || 'DM'}${disease ? ', ' + disease : ''})${pmidIds(a.pmids).length ? ` [PMID: ${pmidIds(a.pmids).join('] [PMID: ')}]` : ''}${visibleAlias(a.alias) ? ` ${visibleAlias(a.alias)}` : ''}`;
+        }).join(', ');
         if (hgmdPlainAa) hsText = hsText ? `${hsText}, ${hgmdPlainAa}` : hgmdPlainAa;
         let uiHsText = pm5Alleles.map(a => {
             const papers = pmidBrackets(pmidsForC(a.hgvs_c), '#a855f7');
@@ -1855,9 +1913,12 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
             const label = escHtml(a.display_hgvs_c || a.hgvs_c);
             const name = label;
             const prot = (a.display_hgvs_p || a.amino) ? ` (${escHtml(a.display_hgvs_p || a.amino)})` : '';
-            const alias = a.alias ? ` ${escHtml(a.alias)}` : '';
+            const alias = visibleAlias(a.alias) ? ` ${escHtml(visibleAlias(a.alias))}` : '';
             const papers = pmidBrackets(a.pmids, '#a855f7');
-            return `${name}${prot} (HGMD ${escHtml(a.tag || 'DM')})${papers ? ` ${papers}` : ''}${alias}`;
+            const acc = hgmdAccList(a).join(', ');
+            const disease = hgmdDisease(a);
+            const hgmdName = acc ? `HGMD ${escHtml(acc)} ${escHtml(a.tag || 'DM')}` : `HGMD ${escHtml(a.tag || 'DM')}`;
+            return `${name}${prot} (${hgmdName}${disease ? ', ' + escHtml(disease) : ''})${papers ? ` ${papers}` : ''}${alias}`;
         })).join('<br>');
         
         if (fullTheoretical === "None found.") fullTheoretical = `PM5 Local Alleles: ${hsText}`;
@@ -1878,9 +1939,14 @@ if (res.parsed_data.c_allele_search_link || res.parsed_data.p_allele_search_link
     }
 
     if (res.parsed_data.regional_hotspot && res.parsed_data.regional_hotspot.length > 0) {
-        let totalHS = res.parsed_data.regional_hotspot.length;
-        let hsText = res.parsed_data.regional_hotspot.map(a => `${_alleleLabel(a)} (${a.significance}) [ClinVar Variation ID: ${a.vid || '?'}]`).join(', ');
-        let uiHsText = res.parsed_data.regional_hotspot.map(a => {
+        const regionalRows = res.parsed_data.regional_hotspot.slice().sort((a, b) => {
+            const na = parseInt((String(a.hgvs_p || a.hgvs_c || '').match(/(\d+)/) || [])[1] || '0', 10);
+            const nb = parseInt((String(b.hgvs_p || b.hgvs_c || '').match(/(\d+)/) || [])[1] || '0', 10);
+            return na - nb;
+        });
+        let totalHS = regionalRows.length;
+        let hsText = regionalRows.map(a => `${_alleleLabel(a)} (${a.significance}) [ClinVar Variation ID: ${a.vid || '?'}]`).join(', ');
+        let uiHsText = regionalRows.map(a => {
             const papers = pubmedLinks(a.pmids, '#f43f5e');
             return `${_alleleLabel(a)} (${a.significance}) <a href="https://www.ncbi.nlm.nih.gov/clinvar/variation/${a.vid}/" target="_blank" style="color:#f43f5e; text-decoration:underline;">[VID: ${a.vid || '?'}]</a>${papers ? ` ${papers}` : ''}`;
         }).join('<br>');
@@ -1927,12 +1993,21 @@ function refseqSynonymBlock(pd) {
     picked.push(row);
   });
   picked.sort((a, b) => maneRoleRank(a) - maneRoleRank(b));
-  const others = picked.map((row) => {
+  const mane = picked.filter((row) => maneRoleRank(row) < 2);
+  const rest = picked.length - mane.length;
+  // A short overlap list is the transcript set curators compare across tools.
+  // A long list is the same allele repeated on every isoform, so only MANE is named.
+  const named = rest <= 8 ? picked : mane;
+  const hidden = rest <= 8 ? 0 : rest;
+  const others = named.map((row) => {
     const full = String(row.full || ((row.refseq || '') + ':' + (row.hgvs_c || ''))).trim();
     const protein = String(row.hgvs_p || '').trim();
     const badges = maneRoleText(row);
     return esc(full) + (protein ? ' (' + esc(protein) + ')' : '') + (badges ? ' <strong>' + esc(badges) + '</strong>' : '');
   });
+  if (hidden) {
+    others.push(hidden + ' other transcript numbering' + (hidden === 1 ? '' : 's') + ' of this same allele are not listed.');
+  }
   if (!others.length) return '';
   const links = (pd && pd.refseq_browser_links) || {};
   const linkHtml = ['ucsc', 'ensembl', 'ncbi'].map((key) => {
@@ -1941,7 +2016,10 @@ function refseqSynonymBlock(pd) {
     const label = key === 'ucsc' ? 'UCSC' : (key === 'ensembl' ? 'Ensembl' : 'NCBI');
     return '<a href="' + esc(url) + '" target="_blank" rel="noopener" style="color:#7dd3fc; text-decoration:underline;">' + label + '</a>';
   }).filter(Boolean).join(' · ');
-  return '<div class="eval-allele-wide"><span class="data-pill" style="border-color: #38bdf8; background: rgba(56, 189, 248, 0.1); color: #e0f2fe; display: block; max-width: fit-content;">Also reported as (alternate transcript numbering — search papers with these):<br><span style="font-size:12px; font-weight:normal; line-height:1.55;">' + others.join('<br>') + '</span>'
+  const title = mane.length
+    ? 'Also reported as (alternate transcript numbering — search papers with these):'
+    : 'Alternate transcripts:';
+  return '<div class="eval-allele-wide"><span class="data-pill" style="border-color: #38bdf8; background: rgba(56, 189, 248, 0.1); color: #e0f2fe; display: block; max-width: fit-content;">' + title + '<br><span style="font-size:12px; font-weight:normal; line-height:1.55;">' + others.join('<br>') + '</span>'
     + '<br><span style="font-size:11px; font-weight:normal; opacity:0.85;">Same genomic allele under different numbering, not a different variant.</span>'
     + (linkHtml ? '<br><span style="font-size:11px; font-weight:normal;">Confirm the base: ' + linkHtml + '</span>' : '')
     + '</span></div>';
@@ -2129,6 +2207,15 @@ function clinvarPillText(sig) {
   if (labels.length) return labels.join(' / ');
   return text || 'Link';
 }
+const _seqMapExons = (res.parsed_data.splice_viz && (res.parsed_data.splice_viz.exons_full || res.parsed_data.splice_viz.exons)) || [];
+const sequenceMapLauncher = (typeof buildSequenceMapLauncher === 'function')
+  ? buildSequenceMapLauncher(res.parsed_data.sequence_map_viz, {
+      gene: res.effective_gene || res.parsed_data.gene_symbol || res.parsed_data.gene || '',
+      cDot: res.parsed_data.c_dot || res.parsed_data.hgvs_c || '',
+      variantExon: res.parsed_data.variant_exon ?? res.parsed_data.snpeff_exon_rank ?? null,
+      exons: _seqMapExons,
+    })
+  : '';
 const panelHtml = `
 <section class="eval-section">
   <h3 class="eval-section-title">Variant annotation</h3>
@@ -2147,6 +2234,7 @@ ${nextMetPill}
 ${inframePreservedPill}
   </div>
   ${transcriptMapHtml}
+  ${sequenceMapLauncher}
 </section>
 <section class="eval-section">
   <h3 class="eval-section-title eval-section-title--with-source">In silico splicing ${spliceInSilicoSourceLabel(res.parsed_data)}</h3>
@@ -2197,6 +2285,21 @@ ${(() => {
 ${clingenPill}
 ${grPill}
 ${(!res.parsed_data.noncoding_track && res.parsed_data.uniprot_link) ? `<span class="data-pill">UniProt: <strong><a href="${res.parsed_data.uniprot_link}" target="_blank" style="color:var(--primary); text-decoration:underline;">View Target</a></strong></span>` : ''}
+${(() => {
+  const pd = res.parsed_data;
+  if (pd.noncoding_track || !pd.uniprot_domain_checked || showTruncEvidencePills) return '';
+  if (pd.has_critical_domain) {
+    const aa = Number(pd.uniprot_residue || pd.protein_start || 0);
+    const note = String(pd.uniprot_coordinate_note || '').trim();
+    const structures = (pd.uniprot_secondary_structure || []).map((item) => String(item || '').trim()).filter(Boolean);
+    let text = String(pd.critical_domain_names || 'Functional region');
+    if (aa > 0) text += ' at aa ' + aa;
+    if (note) text += ' [' + note + ']';
+    if (structures.length) text += '. Secondary structure: ' + structures.join('; ');
+    return `<span class="data-pill" style="border-color:#fca5a5;background:rgba(239,68,68,0.1);color:#fca5a5;">UniProt feature: <strong>${esc(text)}</strong></span>`;
+  }
+  return `<span class="data-pill">UniProt feature: <strong>None at this residue</strong></span>`;
+})()}
 ${(() => {
   const md = res.parsed_data;
   if (md.noncoding_track || !md.metadome_checked || md.metadome_status === 'skipped') return '';

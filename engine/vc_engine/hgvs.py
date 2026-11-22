@@ -42,6 +42,11 @@ def _normalize_dna_hgvs_prefix(c_dot) -> str:
     s = re.sub(r"\s+", "", (c_dot or "").strip())
     if not s:
         return ""
+    # `..-56+1G>T` is `c.-56+1G>T` after the type letter was replaced by a dot.
+    # `c..-56+1G>T` collapses the same way. A real `c.-56+1G>T` is unchanged.
+    s = re.sub(r"^([cnr])\.+(?=-?\d)", r"\1.", s, flags=re.I)
+    if not _HGVS_DNA_PREFIX_RE.match(s):
+        s = re.sub(r"^\.+(?=-?\d)", "c.", s)
     match = _HGVS_DNA_PREFIX_RE.match(s)
     if match:
         s = match.group(0).lower() + s[match.end():]
@@ -90,12 +95,27 @@ def _vep_hgvs_query(transcript, c_dot, gene="") -> str:
     return ""
 
 
-def vep_hgvs_attempt_list(transcript, c_dot, gene="", enst="") -> list:
-    """VEP retries for a requested accession: versioned, then versionless, then ENST.
+# Versionless NM_/NR_ often 400s on UTR and intronic alleles, and a following
+# GENE:c. hit can land on a different isoform. Probe these versions only when
+# the intake id itself has no version.
+_VEP_VERSION_PROBES = (".2", ".1", ".3", ".4", ".5")
 
-    A ``GENE:c.`` query is not included once the user asked for NM_/NR_/ENST.
-    That fallback can land on a different isoform. When no accession was
-    requested, the single gene-level query is returned.
+
+def hgvs_query_is_gene_level(query) -> bool:
+    """True for ``CELF2:c.…``. False for ``NM_`` / ``NR_`` / ``ENST`` queries."""
+    left = str(query or "").split(":", 1)[0].strip()
+    return bool(left) and not _is_transcript_accession(left)
+
+
+def vep_hgvs_attempt_list(transcript, c_dot, gene="", enst="") -> list:
+    """VEP HGVS order. Stop at the first HTTP 200 that carries coordinates.
+
+    1. Intake accession with its version (``NM_001326320.2:c.…``).
+    2. If the intake id is versionless: ``.2``, ``.1``, ``.3``, ``.4``, ``.5``.
+       The bare versionless id is not queried.
+    3. Mapped ``ENST`` (version kept when the mapped id has one).
+    4. ``GENE:c.`` last. Callers must not let that hit replace a
+       transcript-anchored GRCh38 coordinate.
     """
     cd = _normalize_dna_hgvs_prefix(c_dot)
     if not cd:
@@ -106,19 +126,36 @@ def vep_hgvs_attempt_list(transcript, c_dot, gene="", enst="") -> list:
         if query and query not in out:
             out.append(query)
 
+    def add_accession(raw_id, probe_versions=False):
+        raw_id = (raw_id or "").strip()
+        if not _is_transcript_accession(raw_id):
+            return
+        base, dot, version = raw_id.partition(".")
+        if dot and version:
+            add(f"{raw_id}:{cd}")
+            return
+        # Only a versionless RefSeq intake id is probed. A mapped ENST is
+        # queried as given; inventing ENST versions is a different transcript.
+        if probe_versions and base.upper().startswith(("NM_", "NR_")):
+            for suffix in _VEP_VERSION_PROBES:
+                add(f"{base}{suffix}:{cd}")
+            return
+        add(f"{raw_id}:{cd}")
+
     raw = (transcript or "").strip()
     if _is_transcript_accession(raw):
-        add(f"{raw}:{cd}")
-        base = raw.split(".", 1)[0]
-        if base != raw:
-            add(f"{base}:{cd}")
-        en = (enst or "").strip()
-        if _is_transcript_accession(en):
-            add(f"{en.split('.', 1)[0]}:{cd}")
+        add_accession(raw, probe_versions=True)
+        add_accession(enst)
+        gene_q = _vep_hgvs_query("", c_dot, gene)
+        if gene_q:
+            add(gene_q)
         return out
     en = (enst or "").strip()
     if _is_transcript_accession(en):
-        add(f"{en.split('.', 1)[0]}:{cd}")
+        add_accession(en)
+        gene_q = _vep_hgvs_query("", c_dot, gene)
+        if gene_q:
+            add(gene_q)
         return out
     gene_q = _vep_hgvs_query("", c_dot, gene)
     if gene_q:
@@ -407,6 +444,25 @@ def _protein_position_from_hgvs_label(label):
             except (TypeError, ValueError):
                 continue
     return None
+
+
+def hgvs_c_from_vep_transcript(vep_hits, transcript) -> str:
+    """c./n./r. tail for one transcript from a VEP HGVS response."""
+    base = str(transcript or "").split(".", 1)[0].strip().upper()
+    if not base or not isinstance(vep_hits, list) or not vep_hits:
+        return ""
+    hit = vep_hits[0] if isinstance(vep_hits[0], dict) else {}
+    for consequence in hit.get("transcript_consequences") or []:
+        if not isinstance(consequence, dict):
+            continue
+        transcript_id = str(consequence.get("transcript_id") or "").split(".", 1)[0].upper()
+        if transcript_id != base:
+            continue
+        hgvsc = str(consequence.get("hgvsc") or "")
+        tail = hgvsc.split(":")[-1].strip() if hgvsc else ""
+        if re.match(r"^[cnr]\.", tail, re.I):
+            return tail
+    return ""
 
 
 def format_genomic_hgvs(chrom, start, end, ref, alt) -> str:

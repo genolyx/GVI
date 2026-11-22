@@ -157,6 +157,29 @@ describe("criterion evidence sentences", () => {
     expect(sentence).toBe("Start-loss truncates <10%, but bypasses upstream P/LP evidence");
   });
 
+  it("uses the exon-skip fraction when an in-frame splice has no NMD truncation", () => {
+    const sentence = criterionEvidence(
+      doc({
+        consequence: "splice_donor_variant",
+        exonRank: 2,
+        exonTotal: 5,
+        parsed: {
+          splice_is_in_frame: true,
+          nmd_escape: true,
+          nmd_escape_truncation_fraction: 0,
+          splice_fraction_lost: 0.23411371237458195,
+          skipped_exon_pathogenic_hit_count: 4,
+          clingen_haplo_score: "N/A",
+        },
+      }),
+      "PVS1_Strong",
+      "In-frame splice skip removes >= 10% of the protein (23.4%). Mechanism unknown."
+    );
+    expect(sentence).toBe(
+      "In-frame donor skip of exon 2 of 5 removes 23.4% of the protein, and the skipped exon has 4 ClinVar pathogenic or likely pathogenic variants. Mechanism unknown — look up."
+    );
+  });
+
   it("leaves a sub-threshold REVEL out of PP3 evidence", () => {
     const sentence = criterionEvidence(
       doc({

@@ -2245,6 +2245,122 @@ def _sync_early_oof_next_met_splice_logic(parsed_data):
         parsed_data['splice_frame_math'] = sfm
 
 
+def _skip_removes_initiator(parsed_data):
+    """True when the skipped interval contains the annotated AUG (c.1–3)."""
+    try:
+        start = int(parsed_data.get('splice_target_start_cds') or 0)
+        end = int(parsed_data.get('splice_target_end_cds') or 0)
+    except (TypeError, ValueError):
+        return False
+    return end >= start and start <= 3 and end >= 3
+
+
+def _initiator_skip_touches_invariant(c_dot):
+    cj = _canonical_splice_junction_from_hgvs(c_dot or '')
+    if not cj:
+        return False
+    try:
+        near = int(cj.get('offset') or 0)
+        far = int(cj.get('offset_end') or near)
+    except (TypeError, ValueError):
+        return False
+    if near > far:
+        near, far = far, near
+    return near <= 2 and far >= 1
+
+
+def _apply_initiator_exon_skip_start_loss(parsed_data, http_session=None):
+    """
+    A whole-exon skip of the first coding exon removes Met1.
+
+    An in-frame length only means the retained codons stay in their original
+    frame. It does not leave the annotated start on the transcript. The next
+    original-frame AUG after the skipped exon is the re-initiation candidate.
+    """
+    if not _skip_removes_initiator(parsed_data):
+        return False
+    rank = parsed_data.get('variant_exon') or 'the first coding exon'
+    parsed_data['initiator_exon_skip'] = True
+    if parsed_data.get('splice_is_in_frame') is not True:
+        parsed_data['nmd_decision_basis'] = (
+            f"Skipping exon {rank} removes the initiation codon and shifts the "
+            "downstream frame. Met1 is not retained."
+        )
+        parsed_data['initiator_exon_skip_sop'] = (
+            "<b>SOP logic:</b> this skip removes the annotated start codon and "
+            "changes the downstream frame. It is start loss, not an internal exon deletion."
+        )
+        return True
+    end = int(parsed_data.get('splice_target_end_cds') or 0)
+    cds = parsed_data.get('cds_seq') or ''
+    if not cds and http_session is not None:
+        try:
+            cds = _ensure_cds_seq(parsed_data, http_session) or ''
+        except Exception:
+            cds = parsed_data.get('cds_seq') or ''
+    from vc_engine.truncation import start_loss_fraction_from_next_met
+    met = _next_inframe_met_aa_after_cds(cds, end)
+    try:
+        length = int(parsed_data.get('protein_length') or 0)
+    except (TypeError, ValueError):
+        length = 0
+    parsed_data['met_reinitiation'] = True
+    parsed_data['nmd_escape'] = True
+    if met and length:
+        frac = start_loss_fraction_from_next_met(met, length)
+        parsed_data['next_methionine_position'] = met
+        parsed_data['nmd_escape_truncation_fraction'] = frac
+        locus = _next_met_exon_locus(parsed_data, met)
+        where = _next_met_where_phrase(met, locus)
+        if locus:
+            parsed_data['next_methionine_exon'] = locus['exon']
+            parsed_data['next_methionine_cdot'] = locus['cdot']
+            parsed_data['next_methionine_nt_in_exon'] = locus['nt_in_exon']
+        pct = round(frac * 100, 1)
+        basis = (
+            f"Skipping exon {rank} removes the initiation codon (c.1). The exon length "
+            f"is a multiple of 3, so the retained codons stay in frame, but Met1 is not "
+            f"on the transcript. The next in-frame methionine is {where} "
+            f"({pct}% of the protein to that methionine)."
+        )
+        canonical = _initiator_skip_touches_invariant(parsed_data.get('c_dot'))
+        if canonical and frac >= 0.10:
+            decision = (
+                f"{where} ({pct}% of the protein, &ge;10%) &rarr; <b>PVS1</b> "
+                "(start codon removed; re-initiation is past 10%)."
+            )
+        elif canonical:
+            decision = (
+                f"{where} ({pct}% of the protein, &lt;10%). Review this as start-loss "
+                "re-initiation."
+            )
+        else:
+            decision = (
+                f"{where} ({pct}% of the protein). The ±1/±2 bases are intact, so this "
+                "is not scored as a canonical splice null."
+            )
+        sop = (
+            "<b>SOP logic:</b> the skipped exon contains the annotated start codon. "
+            f"This is start loss, not an internal in-frame deletion that keeps Met1. "
+            f"<b>Next methionine:</b> {decision}"
+        )
+    else:
+        basis = (
+            f"Skipping exon {rank} removes the initiation codon (c.1). No later "
+            "in-frame methionine was found in the retained coding sequence."
+        )
+        sop = (
+            "<b>SOP logic:</b> the skipped exon contains the annotated start codon, "
+            "and no later in-frame methionine was found. This is start loss."
+        )
+    parsed_data['nmd_decision_basis'] = basis
+    parsed_data['initiator_exon_skip_sop'] = sop
+    math = str(parsed_data.get('splice_frame_math') or '')
+    if 'initiation codon' not in math:
+        parsed_data['splice_frame_math'] = (math + ' ' + basis).strip()
+    return True
+
+
 def _suppress_start_loss_nmd_for_exon_skip_primary(parsed_data):
     """
     Start-loss / next-Met re-initiation applies to the reference ORF, not a skip isoform.
@@ -2257,8 +2373,9 @@ def _suppress_start_loss_nmd_for_exon_skip_primary(parsed_data):
         return
     if _coding_indel_frameshift_owns_truncation(parsed_data):
         return
-    # Early-OOF next Met is the N-terminal readout for this skip; do not clear it.
-    if parsed_data.get('early_oof_exon_skip_next_met'):
+    # Early-OOF next Met, and a skip that removes the initiator, own the
+    # N-terminal readout. Do not clear those methionines.
+    if parsed_data.get('early_oof_exon_skip_next_met') or parsed_data.get('initiator_exon_skip'):
         return
     parsed_data.pop('nmd_math', None)
     parsed_data.pop('next_methionine_position', None)
@@ -3622,7 +3739,287 @@ _UTR_DONOR_CODING_SKIP_KEYS = (
     "deleted_exon_pathogenic_link",
     "early_oof_exon_skip_next_met",
     "next_methionine_position",
+    "initiator_exon_skip",
+    "initiator_exon_skip_sop",
+    "met_reinitiation",
 )
+
+
+def _mrna_rows_by_rank(parsed_data):
+    rows = {}
+    for row in parsed_data.get("mrna_exons") or []:
+        try:
+            rank = int(row.get("rank") or 0)
+        except (TypeError, ValueError):
+            continue
+        if rank > 0:
+            rows[rank] = row
+    return rows
+
+
+def _mrna_row_len(row):
+    if not isinstance(row, dict):
+        return 0
+    try:
+        length = int(row.get("len_bp") or 0)
+    except (TypeError, ValueError):
+        length = 0
+    if length > 0:
+        return length
+    try:
+        return int(row["end"]) - int(row["start"]) + 1
+    except (TypeError, ValueError, KeyError):
+        return 0
+
+
+def _utr5_bases_before_atg(parsed_data):
+    """Bases of 5′ UTR inside the exon that contains the ATG.
+
+    Genomic CDS bounds win. Otherwise the first coding exon's mRNA length
+    minus its CDS length, when a later mRNA exon exists so those extra
+    bases are not a 3′ UTR.
+    """
+    coding = parsed_data.get("coding_exons") or []
+    rank = _first_coding_mrna_exon_rank_from_rows(coding)
+    if not rank:
+        return None
+    rows = _mrna_rows_by_rank(parsed_data)
+    row = rows.get(rank)
+    coding_row = None
+    for item in coding:
+        try:
+            if int(item.get("anatomical_rank") or 0) == rank:
+                coding_row = item
+                break
+        except (TypeError, ValueError):
+            continue
+    if row is None:
+        row = coding_row
+    if row is None:
+        return None
+    utr = None
+    try:
+        cds_lo = int(parsed_data.get("cds_genomic_start") or 0)
+        cds_hi = int(parsed_data.get("cds_genomic_end") or 0)
+        start = int(row.get("start") or 0)
+        end = int(row.get("end") or 0)
+        strand = int(parsed_data.get("transcript_strand") or 0)
+    except (TypeError, ValueError):
+        cds_lo = cds_hi = start = end = strand = 0
+    if cds_lo and cds_hi and start and end and strand:
+        utr = (end - cds_hi) if strand < 0 else (cds_lo - start)
+        if utr < 0:
+            utr = None
+    if utr is None and coding_row is not None:
+        try:
+            cds_len = int(coding_row["end_cds"]) - int(coding_row["start_cds"]) + 1
+        except (KeyError, TypeError, ValueError):
+            cds_len = 0
+        full = _mrna_row_len(row)
+        later = max(rows) if rows else rank
+        if full >= cds_len > 0 and rank < later:
+            utr = full - cds_len
+    if utr is None:
+        return None
+    return rank, utr, rows
+
+
+def _utr_exon_bounds(parsed_data):
+    """cDNA bounds of every exon upstream of the ATG, 3′ end closest to c.-1."""
+    found = _utr5_bases_before_atg(parsed_data)
+    if not found:
+        return []
+    rank, utr, rows = found
+    bounds = []
+    if utr > 0:
+        bounds.append({
+            "rank": rank, "c_start": -utr, "c_end": -1, "row": rows.get(rank),
+        })
+        cursor = -utr
+    else:
+        cursor = 0
+    for prev in range(rank - 1, 0, -1):
+        row = rows.get(prev)
+        if not row:
+            break
+        length = _mrna_row_len(row)
+        if length <= 0:
+            break
+        c_end = cursor - 1 if cursor < 0 else -1
+        c_start = c_end - length + 1
+        bounds.append({
+            "rank": prev, "c_start": c_start, "c_end": c_end, "row": row,
+        })
+        cursor = c_start
+    return bounds
+
+
+def utr_exon_for_negative_anchor(parsed_data, anchor, sign="+"):
+    """mRNA exon whose donor (``+``) or acceptor (``-``) is this negative c. anchor.
+
+    ``c.-56+1`` is the donor of the UTR exon that ends at c.-56. Coding-exon
+    ranks cannot name that exon: c.-56 is not a CDS coordinate.
+    """
+    try:
+        anchor = int(anchor)
+    except (TypeError, ValueError):
+        return None
+    if anchor >= 1:
+        return None
+    edge_key = "c_start" if sign == "-" else "c_end"
+    for item in _utr_exon_bounds(parsed_data):
+        if item.get(edge_key) != anchor or not item.get("row"):
+            continue
+        row = dict(item["row"])
+        row["rank"] = item["rank"]
+        row["c_start"] = item["c_start"]
+        row["c_end"] = item["c_end"]
+        return row
+    return None
+
+
+def _chrom_bare(value):
+    text = str(value or "").strip()
+    if text.lower().startswith("chr"):
+        text = text[3:]
+    return text
+
+
+def _clear_moved_broad_spliceai(parsed_data):
+    if parsed_data.get("spliceai_from_emg") or parsed_data.get("spliceai_emg_full_fallback"):
+        return
+    parsed_data.pop("vep_vcf_string", None)
+    if not parsed_data.get("spliceai_fetched"):
+        return
+    parsed_data.pop("spliceai_fetched", None)
+    for key in (
+        "spliceai_ds_ag", "spliceai_ds_al", "spliceai_ds_dg", "spliceai_ds_dl",
+        "spliceai_dp_ag", "spliceai_dp_al", "spliceai_dp_dg", "spliceai_dp_dl",
+        "splice_api_error",
+    ):
+        parsed_data.pop(key, None)
+
+
+def _prefer_versioned_hgvs_query(parsed_data):
+    """Log the transcript HGVS that anchored the locus, never ``GENE:c.``."""
+    from vc_engine.hgvs import _normalize_dna_hgvs_prefix
+
+    used = str(parsed_data.get("vep_hgvs_query_used") or "")
+    left = used.split(":", 1)[0]
+    if used and _is_transcript_accession(left) and "." in left:
+        parsed_data["vep_hgvs_query_used"] = used
+        return
+    cd = _normalize_dna_hgvs_prefix(parsed_data.get("c_dot") or "")
+    tx = str(
+        parsed_data.get("transcript_hgvs_id")
+        or parsed_data.get("target_transcript_raw")
+        or ""
+    ).strip()
+    if _is_transcript_accession(tx) and "." in tx and cd:
+        query = f"{tx}:{cd}"
+    else:
+        en = str(parsed_data.get("ensembl_transcript_id") or "").strip()
+        query = f"{en}:{cd}" if en.upper().startswith("ENST") and cd else ""
+    if query:
+        parsed_data["vep_hgvs_query_used"] = query
+        parsed_data["vep_hgvs_query"] = query
+
+
+def _lock_pre_atg_utr_donor_locus(parsed_data):
+    """Keep the genomic donor of the UTR exon that ends at c.-N.
+
+    Intake ``chr10:10846157`` matches that donor for CELF2
+    ``NM_001326320.2:c.-56+1G>T``. A ``CELF2:c.`` VEP hit at chr10:11018035
+    does not.
+    """
+    c_dot = str(parsed_data.get("c_dot") or "")
+    if not re.search(r"c\.-\d+\+", c_dot.replace(" ", ""), re.I):
+        return False
+    anchor = _pre_atg_utr_donor_anchor(c_dot, "splice_donor_variant")
+    if anchor is None:
+        return False
+    exon = utr_exon_for_negative_anchor(parsed_data, anchor, "+")
+    if not exon:
+        return False
+    try:
+        rank = int(exon.get("rank") or 0)
+        start = int(exon.get("start") or 0)
+        end = int(exon.get("end") or 0)
+    except (TypeError, ValueError):
+        return False
+    if rank <= 0:
+        return False
+    parsed_data["pre_atg_utr_donor_exon"] = rank
+    parsed_data["variant_exon"] = rank
+    first = _first_coding_mrna_exon_rank_from_rows(parsed_data.get("coding_exons") or [])
+    if first:
+        parsed_data["first_coding_exon_rank"] = first
+    if start <= 0 or end < start:
+        return True
+    plus = max(start, end) + 1
+    minus = min(start, end) - 1
+    intake = parsed_data.get("intake_genomic")
+    intake = intake if isinstance(intake, dict) else {}
+    try:
+        ipos = int(intake.get("pos") or 0)
+    except (TypeError, ValueError):
+        ipos = 0
+    ichrom = _chrom_bare(intake.get("chrom"))
+    echrom = _chrom_bare(exon.get("chr") or parsed_data.get("transcript_chrom"))
+    chosen = None
+    if ipos and (not ichrom or not echrom or ichrom == echrom):
+        if ipos == plus:
+            chosen = plus
+        elif ipos == minus:
+            chosen = minus
+    if chosen is None:
+        try:
+            strand = int(parsed_data.get("transcript_strand") or 0)
+        except (TypeError, ValueError):
+            strand = 0
+        if strand < 0:
+            chosen = minus
+        elif strand > 0:
+            chosen = plus
+    if not chosen or chosen <= 0:
+        return True
+    chrom = echrom or ichrom
+    if not chrom:
+        return True
+    stored = "chr" + chrom
+    try:
+        current = int(parsed_data.get("grch38_start") or 0)
+    except (TypeError, ValueError):
+        current = 0
+    current_chrom = _chrom_bare(parsed_data.get("grch38_chrom"))
+    moved = current != chosen or (current_chrom and current_chrom != chrom)
+    used = str(parsed_data.get("vep_hgvs_query_used") or parsed_data.get("vep_hgvs_query") or "")
+    gene_hit = str(parsed_data.get("grch38_anchor") or "") == "gene" or (
+        bool(used) and not _is_transcript_accession(used.split(":", 1)[0])
+    )
+    intake_match = ipos == chosen
+    if moved or gene_hit:
+        if moved:
+            _clear_moved_broad_spliceai(parsed_data)
+        parsed_data["grch38_chrom"] = stored
+        parsed_data["grch38_start"] = chosen
+        parsed_data["grch38_end"] = chosen
+        if intake_match:
+            ref = str(intake.get("ref") or "").strip().upper()
+            alt = str(intake.get("alt") or "").strip().upper()
+            if ref and alt:
+                parsed_data["ref"] = ref
+                parsed_data["alt"] = alt
+        parsed_data.pop("vep_vcf_string", None)
+    parsed_data["utr_donor_locus_locked"] = True
+    parsed_data["vep_transcript_locus_ok"] = True
+    parsed_data["grch38_anchor"] = "intake_exon" if intake_match else "transcript_exon"
+    _prefer_versioned_hgvs_query(parsed_data)
+    ref = str(parsed_data.get("ref") or "").strip().upper()
+    alt = str(parsed_data.get("alt") or "").strip().upper()
+    if ref and alt:
+        parsed_data["spliceai_query_variant"] = f"{chrom}-{chosen}-{ref}-{alt}"
+    return True
 
 
 def _apply_pre_atg_splice_donor_context(parsed_data, c_dot, cons):
@@ -3638,21 +4035,29 @@ def _apply_pre_atg_splice_donor_context(parsed_data, c_dot, cons):
     first_rank = _first_coding_mrna_exon_rank_from_rows(parsed_data.get("coding_exons") or [])
     if first_rank:
         parsed_data["first_coding_exon_rank"] = first_rank
-    try:
-        snp = int(parsed_data.get("snpeff_exon_rank") or 0)
-    except (TypeError, ValueError):
-        snp = 0
-    try:
-        ve = int(parsed_data.get("variant_exon") or 0)
-    except (TypeError, ValueError):
-        ve = 0
-    if snp > 0 and (not first_rank or snp < first_rank):
-        parsed_data["variant_exon"] = snp
-    elif first_rank and ve >= first_rank:
-        parsed_data.pop("variant_exon", None)
+    resolved = utr_exon_for_negative_anchor(parsed_data, anc, "+")
+    if resolved:
+        parsed_data["variant_exon"] = int(resolved["rank"])
+        parsed_data["pre_atg_utr_donor_exon"] = int(resolved["rank"])
+    else:
+        try:
+            snp = int(parsed_data.get("snpeff_exon_rank") or 0)
+        except (TypeError, ValueError):
+            snp = 0
+        try:
+            ve = int(parsed_data.get("variant_exon") or 0)
+        except (TypeError, ValueError):
+            ve = 0
+        if snp > 0 and (not first_rank or snp < first_rank):
+            parsed_data["variant_exon"] = snp
+        elif first_rank and ve >= first_rank:
+            parsed_data.pop("variant_exon", None)
     for key in _UTR_DONOR_CODING_SKIP_KEYS:
         parsed_data.pop(key, None)
-    shown = parsed_data.get("variant_exon") or snp or "?"
+    protein = str(parsed_data.get("hgvs_p") or "")
+    if re.search(r"met\s*1", protein, re.I):
+        parsed_data.pop("hgvs_p", None)
+    shown = parsed_data.get("variant_exon") or parsed_data.get("pre_atg_utr_donor_exon") or "?"
     first_bit = (
         f" First coding exon is mRNA exon {first_rank}; that exon and the ORF stay intact."
         if first_rank
@@ -5134,10 +5539,45 @@ def _hit_at_user_splice_junction_locus(user_c_dot, cand_c, parsed_data=None):
     return _same_canonical_splice_junction_locus(user_c_dot, cand_c)
 
 
+def _max_splice_predictor(parsed_data):
+    """Highest absolute SpliceAI or Pangolin delta on the record."""
+    best = 0.0
+    for key in (
+        'spliceai_ds_ag', 'spliceai_ds_al', 'spliceai_ds_dg', 'spliceai_ds_dl',
+        'pangolin_ds_sg', 'pangolin_ds_sl',
+    ):
+        try:
+            best = max(best, abs(float((parsed_data or {}).get(key) or 0)))
+        except (TypeError, ValueError):
+            continue
+    return best
+
+
+def _structural_exon_skip_allowed(parsed_data, c_dot):
+    """
+    ±1/±2 ablates the splice site, so the exon-skip model does not need a score.
+
+    A farther intronic allele, such as c.210+5_210+10del, is an exon skip only
+    when SpliceAI or Pangolin clears the same 0.2 floor used for reconcile.
+    """
+    text = str(c_dot or '')
+    if not re.search(r'c\.(-?\d+)[+-]', text, re.I):
+        return True
+    if (
+        _junction_allele_includes_invariant(text, 'donor')
+        or _junction_allele_includes_invariant(text, 'acceptor')
+    ):
+        return True
+    return _max_splice_predictor(parsed_data) >= SPLICEAI_RECONCILE_MIN
+
+
 def _apply_canonical_splice_hgvs_override(parsed_data):
-    """Force splice_donor/splice_acceptor when HGVS is a canonical junction change."""
-    cj = _canonical_splice_junction_from_hgvs(parsed_data.get('c_dot') or '')
+    """Force splice_donor/splice_acceptor when HGVS changes the ±1/±2 site."""
+    c_dot = parsed_data.get('c_dot') or ''
+    cj = _canonical_splice_junction_from_hgvs(c_dot)
     if not cj:
+        return
+    if not _junction_allele_includes_invariant(c_dot, cj.get('site') or ''):
         return
     parsed_data.setdefault('original_consequence', parsed_data.get('consequence'))
     parsed_data['canonical_splice_junction'] = True
@@ -5259,6 +5699,13 @@ def _spliceai_variant_locus_string(chrom, start, ref, alt, vcf_string=None):
     if c and not c.startswith('chr'):
         c = 'chr' + c.replace('chr', '')
     parsed = _parse_vcf_locus_string(vcf_string)
+    if parsed:
+        _chrom, pos, ref_p, alt_p = parsed
+        try:
+            if int(start) and int(pos) != int(start):
+                parsed = None
+        except (TypeError, ValueError):
+            parsed = None
     if parsed:
         _chrom, pos, ref_p, alt_p = parsed
         return f"{c}-{pos}-{ref_p}-{alt_p}"
@@ -6042,6 +6489,197 @@ def _exonic_coding_cdot(c_dot):
     return True
 
 
+def _exonic_edge_splice_role(parsed_data):
+    """Coding SNV with no c.N± offset: first 1–2 nt of an exon are the acceptor edge, last 1–2 the donor edge."""
+    if not isinstance(parsed_data, dict):
+        return None
+    c_dot = parsed_data.get('c_dot') or ''
+    if not _exonic_coding_cdot(c_dot):
+        return None
+    if _canonical_splice_junction_from_hgvs(c_dot):
+        return None
+    try:
+        pos = int(parsed_data.get('snpeff_cds_pos') or 0)
+    except (TypeError, ValueError):
+        pos = 0
+    if pos <= 0:
+        match = re.search(r'c\.(\d+)', str(c_dot), re.I)
+        pos = int(match.group(1)) if match else 0
+    if pos <= 0:
+        return None
+    for row in parsed_data.get('coding_exons') or []:
+        try:
+            start = int(row.get('start_cds') or 0)
+            end = int(row.get('end_cds') or 0)
+        except (TypeError, ValueError):
+            continue
+        if start <= 0 or end < start or not (start <= pos <= end):
+            continue
+        if pos - start <= 1:
+            return 'acceptor'
+        if end - pos <= 1:
+            return 'donor'
+        return None
+    return None
+
+
+def _apply_exonic_edge_splice_region_note(parsed_data):
+    """Say when a coding SNV is the exon base next to AG or GT.
+
+    c.6704C>T on NM_001385012.1 is the first base of exon 43. The sequence map
+    draws that acceptor edge. VEP also calls it splice-region, but a missense
+    term is stored first, and SpliceAI loss under 0.20 does not build an
+    exon-skip model. This note is that missing splice sentence. It does not
+    replace a note that an actual splice product already wrote.
+    """
+    if not isinstance(parsed_data, dict):
+        return False
+    if (
+        parsed_data.get("splice_frame_math")
+        or parsed_data.get("canonical_splice_junction")
+        or parsed_data.get("spliceai_exon_skip_spliceai_primary")
+        or parsed_data.get("pre_atg_splice_donor")
+        or parsed_data.get("pre_atg_splice_acceptor")
+    ):
+        return False
+    role = _exonic_edge_splice_role(parsed_data)
+    if role not in ("acceptor", "donor"):
+        return False
+    c_dot = str(parsed_data.get("c_dot") or "").strip()
+    try:
+        pos = int(parsed_data.get("snpeff_cds_pos") or 0)
+    except (TypeError, ValueError):
+        pos = 0
+    if pos <= 0:
+        match = re.search(r"c\.(\d+)", c_dot, re.I)
+        pos = int(match.group(1)) if match else 0
+    rank = parsed_data.get("variant_exon") or parsed_data.get("snpeff_exon_rank") or "?"
+    exon_start = exon_end = None
+    for row in parsed_data.get("coding_exons") or []:
+        try:
+            start = int(row.get("start_cds") or 0)
+            end = int(row.get("end_cds") or 0)
+        except (TypeError, ValueError):
+            continue
+        if start <= pos <= end:
+            exon_start, exon_end = start, end
+            break
+    _ag, al, _dg, dl = _spliceai_scores_4(parsed_data)
+    if role == "acceptor":
+        which = "the first base" if pos and pos == exon_start else "the second base"
+        where = (
+            f"{which} of exon {rank}"
+            + (f" (c.{pos})" if pos else "")
+            + f", on the exon side of the acceptor. The AG at c.{pos}-2/c.{pos}-1 is unchanged."
+        )
+        loss_name, loss, dp_raw = "DS_AL", al, parsed_data.get("spliceai_dp_al")
+    else:
+        which = "the last base" if pos and pos == exon_end else "the second-to-last base"
+        where = (
+            f"{which} of exon {rank}"
+            + (f" (c.{pos})" if pos else "")
+            + f", on the exon side of the donor. The GT at c.{pos}+1/c.{pos}+2 is unchanged."
+        )
+        loss_name, loss, dp_raw = "DS_DL", dl, parsed_data.get("spliceai_dp_dl")
+    try:
+        loss_f = float(loss or 0)
+    except (TypeError, ValueError):
+        loss_f = 0.0
+    dp_i = _parse_spliceai_dp(dp_raw)
+    if dp_i is None:
+        dp_bit = ""
+    elif dp_i == 0:
+        dp_bit = " at the variant"
+    else:
+        dp_bit = f" at Δ{dp_i:+d} bp"
+    if loss_f < SPLICEAI_RECONCILE_MIN:
+        call = (
+            f"SpliceAI {loss_name} {loss_f:.2f}{dp_bit} is below 0.20, "
+            "so no exon-skip model is applied."
+        )
+    else:
+        call = f"SpliceAI {loss_name} {loss_f:.2f}{dp_bit}."
+    protein = str(parsed_data.get("hgvs_p") or "").strip()
+    protein_bit = f" The coding change remains {protein}." if protein else ""
+    region_bit = " VEP reports missense and splice-region." if parsed_data.get("also_splice_region") else ""
+    text = f"<b>Exon-edge base:</b> {c_dot} is {where}{region_bit} {call}{protein_bit}"
+    parsed_data["splice_frame_math"] = text
+    parsed_data["exonic_edge_splice_side"] = role
+    plain = re.sub(r"<[^>]+>", "", text)
+    parsed_data["exonic_edge_splice_note"] = plain
+    body = f"{c_dot} is {where}{region_bit} {call}{protein_bit}".strip()
+    item = (
+        "<div class='logic-evidence-item'>"
+        "<div class='logic-evidence-label'>Splice</div>"
+        f"<div class='logic-evidence-body'>{body}</div></div>"
+    )
+    logic = str(parsed_data.get("logic_explanation") or "")
+    if "Exon-edge base" not in logic:
+        if logic.rstrip().endswith("</div>") and "logic-evidence" in logic:
+            parsed_data["logic_explanation"] = logic.rstrip()[:-6] + item + "</div>"
+        else:
+            parsed_data["logic_explanation"] = (
+                f"<div class='logic-evidence'>{item}</div>"
+            )
+    return True
+
+
+def _spliceai_site_role_from_scores(parsed_data, donor_ok, acc_ok):
+    """Donor vs acceptor when an exonic SNV has SpliceAI loss.
+
+    The exon edge wins when that side's loss clears the reconcile floor, so a
+    last-base donor is not framed as the stronger far-site acceptor loss.
+    When both losses are real and the base is not on an edge, the smaller
+    |Δbp| (the variant-proximal call) wins.
+    """
+    _, al, _, dl = _spliceai_scores_4(parsed_data)
+    edge = _exonic_edge_splice_role(parsed_data)
+    if (
+        edge == 'donor'
+        and donor_ok
+        and _spliceai_two_decimal_meets(dl, SPLICEAI_RECONCILE_MIN)
+    ):
+        return 'donor'
+    if (
+        edge == 'acceptor'
+        and acc_ok
+        and _spliceai_two_decimal_meets(al, SPLICEAI_RECONCILE_MIN)
+    ):
+        return 'acceptor'
+    if donor_ok and acc_ok:
+        dp_dl = _parse_spliceai_dp(parsed_data.get('spliceai_dp_dl'))
+        dp_al = _parse_spliceai_dp(parsed_data.get('spliceai_dp_al'))
+        if dp_dl is not None and dp_al is not None and abs(dp_dl) != abs(dp_al):
+            return 'donor' if abs(dp_dl) < abs(dp_al) else 'acceptor'
+        return 'donor' if dl >= al else 'acceptor'
+    if donor_ok:
+        return 'donor'
+    if acc_ok:
+        return 'acceptor'
+    return None
+
+
+def _opposite_loss_corroboration(parsed_data, site):
+    """Sentence when the other site's loss is the same exon skip, not a second isoform."""
+    _, al, _, dl = _spliceai_scores_4(parsed_data)
+    if site == 'donor':
+        score = al
+        dp = _parse_spliceai_dp(parsed_data.get('spliceai_dp_al'))
+        label = 'DS_AL'
+    else:
+        score = dl
+        dp = _parse_spliceai_dp(parsed_data.get('spliceai_dp_dl'))
+        label = 'DS_DL'
+    if not _spliceai_two_decimal_meets(score, SPLICEAI_RECONCILE_MIN):
+        return ''
+    if dp is None or abs(dp) <= 2:
+        return ''
+    return (
+        f"{label}={score:.2f} at Δ{dp:+d} bp corroborates the same exon skip "
+        f"(not a separate product)."
+    )
+
+
 def _coding_snv_spliceai_loss_site(parsed_data):
     """
     Donor or acceptor when SpliceAI loss is primary on an exonic coding SNV.
@@ -6101,13 +6739,7 @@ def _coding_snv_spliceai_loss_site(parsed_data):
         donor_ok = False
     if acc_ok and dg >= SPLICEAI_COMPETING_FLOOR and dg > al:
         acc_ok = False
-    if donor_ok and acc_ok:
-        return 'donor' if dl >= al else 'acceptor'
-    if donor_ok:
-        return 'donor'
-    if acc_ok:
-        return 'acceptor'
-    return None
+    return _spliceai_site_role_from_scores(parsed_data, donor_ok, acc_ok)
 
 
 def _coding_snv_loss_skip_baseline(parsed_data, fallback=''):
@@ -6150,7 +6782,8 @@ def _apply_coding_snv_loss_exon_skip(parsed_data):
 
     ag, al, dg, dl = _spliceai_scores_4(parsed_data)
     gain = dg if site == 'donor' else ag
-    if gain > 0 and gain < SPLICEAI_RECONCILE_MIN:
+    # 0.05 is below the map floor. A same-site gain has to be real before it is a second product.
+    if gain >= 0.10 and gain < SPLICEAI_RECONCILE_MIN:
         parsed_data['spliceai_secondary_gain_product'] = True
         parsed_data['spliceai_gain_map_only'] = True
         parsed_data['spliceai_secondary_mechanism'] = (
@@ -6231,6 +6864,11 @@ def _apply_coding_snv_loss_exon_skip(parsed_data):
     )
     parsed_data['splice_frame_math'] = loss_html or plain
     parsed_data['splice_frame_math_exon_skip_ref'] = plain
+    corroboration = _opposite_loss_corroboration(parsed_data, site)
+    if corroboration and 'corroborates the same exon skip' not in (parsed_data.get('splice_frame_math') or ''):
+        parsed_data['splice_frame_math'] += (
+            f"<br><span style='color:#e2e8f0;font-size:0.92em'>{corroboration}</span>"
+        )
     return True
 
 # Variant-anchored junction: SpliceAI loss at the canonical site (small |Δ|) beats weak
@@ -6455,6 +7093,9 @@ def _stash_secondary_cryptic_gain_before_strip(parsed_data, co, is_don, is_acc, 
     coding_loss = bool(parsed_data.get('coding_snv_spliceai_loss_primary'))
     if gain_ds <= 0:
         return
+    # 0.05 is noise. A same-site gain has to reach 0.10 before it is even a map-only product.
+    if gain_ds < 0.10:
+        return
     if gain_ds < SPLICEAI_RECONCILE_MIN and not coding_loss:
         return
     if coding_loss and gain_ds < SPLICEAI_RECONCILE_MIN:
@@ -6585,6 +7226,9 @@ def _spliceai_exon_skip_takes_precedence_over_weak_cryptic(parsed_data):
             f"See the exon-skip / ORF readout below."
             f"{gain_note}"
         )
+        corroboration = _opposite_loss_corroboration(parsed_data, 'acceptor')
+        if corroboration and 'corroborates the same exon skip' not in (sfm0 or ''):
+            lead += f"<br><span style='color:#e2e8f0;font-size:0.92em'>{corroboration}</span>"
     else:
         gain_note = ''
         sec_ds, _, sec_lbl = _secondary_cryptic_gain_signal(parsed_data, True, False, dg, ag)
@@ -6602,6 +7246,9 @@ def _spliceai_exon_skip_takes_precedence_over_weak_cryptic(parsed_data):
             f"See the exon-skip / ORF readout below."
             f"{gain_note}"
         )
+        corroboration = _opposite_loss_corroboration(parsed_data, 'donor')
+        if corroboration and 'corroborates the same exon skip' not in (sfm0 or ''):
+            lead += f"<br><span style='color:#e2e8f0;font-size:0.92em'>{corroboration}</span>"
     if sec_lines:
         lead += f"<br><span style='color:#e2e8f0;font-size:0.92em'>{' '.join(sec_lines)}</span>"
     lead += "</div>"
@@ -7706,11 +8353,20 @@ def _stash_transcript_mrna_exon_metadata(
                 )
             except (TypeError, ValueError, KeyError):
                 coding = False
-        mrna_rows.append({
+        row = {
             'rank': i + 1,
             'len_bp': length,
             'utr': not coding,
-        })
+        }
+        try:
+            row['start'] = int(exon['start'])
+            row['end'] = int(exon['end'])
+        except (TypeError, ValueError, KeyError):
+            pass
+        chrom = exon.get('seq_region_name') or parsed_data.get('transcript_chrom') or ''
+        if chrom:
+            row['chr'] = chrom
+        mrna_rows.append(row)
     parsed_data['mrna_exons'] = mrna_rows
     if cds_genomic_start is not None and cds_genomic_end is not None:
         e0 = exons[0]
@@ -7736,26 +8392,92 @@ def _stash_transcript_mrna_exon_metadata(
         parsed_data.pop('nmd_trailing_mrna_exons_after_cds', None)
 
 
-def _ensure_cds_seq(parsed_data, http_session):
-    """Fetch CDS sequence from Ensembl when missing (required for intron_variant splice product math)."""
-    cds_seq = parsed_data.get('cds_seq') or ''
-    if cds_seq:
-        return cds_seq
-    enst_id = (parsed_data.get('ensembl_transcript_id') or '').strip()
-    if not enst_id or http_session is None:
-        return ''
+def _clean_cds_seq(text):
+    seq = re.sub(r"[^ACGTN]", "", str(text or "").upper().replace("U", "T"))
+    return seq
+
+
+def _fetch_ensembl_cds_seq(http_session, enst_id):
+    clean = str(enst_id or "").strip().split(".")[0]
+    if not clean.startswith("ENST") or http_session is None:
+        return ""
     try:
-        clean_enst = enst_id.split('.')[0]
-        seq_url = f"https://rest.ensembl.org/sequence/id/{clean_enst}?type=cds"
+        seq_url = f"https://rest.ensembl.org/sequence/id/{clean}?type=cds"
         sresp = http_session.get(seq_url, timeout=60)
-        if getattr(sresp, 'status_code', 0) == 200:
-            cds_seq = (sresp.json() or {}).get('seq', '') or ''
-            if cds_seq:
-                parsed_data['cds_seq'] = cds_seq
-                return cds_seq
+        if getattr(sresp, "status_code", 0) == 200:
+            return _clean_cds_seq((sresp.json() or {}).get("seq", "") or "")
     except Exception as exc:
         print(f"[deep intronic] cds fetch failed: {exc}")
-    return ''
+    return ""
+
+
+def _fetch_ncbi_cds_seq(http_session, accession):
+    """CDS for an NM_ accession. c.328 on NM_018400 is this sequence, not an ENST id."""
+    raw = str(accession or "").strip()
+    if not raw.upper().startswith("NM_") or http_session is None:
+        return ""
+    queries = [raw]
+    bare = raw.split(".")[0]
+    if bare not in queries:
+        queries.append(bare)
+    for query in queries:
+        try:
+            resp = http_session.get(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi",
+                params={
+                    "db": "nuccore",
+                    "id": query,
+                    "rettype": "fasta_cds_na",
+                    "retmode": "text",
+                },
+                timeout=45,
+            )
+            if getattr(resp, "status_code", 0) != 200:
+                continue
+            lines = [
+                line.strip()
+                for line in (getattr(resp, "text", "") or "").splitlines()
+                if line and not line.startswith(">")
+            ]
+            seq = _clean_cds_seq("".join(lines))
+            if seq:
+                return seq
+        except Exception as exc:
+            print(f"[cds] NCBI fetch failed: {exc}")
+    return ""
+
+
+def _nm_accession(parsed_data):
+    for key in ("transcript", "refseq_transcript_id", "target_transcript_raw", "ensembl_transcript_id"):
+        raw = str((parsed_data or {}).get(key) or "").strip()
+        if raw.upper().startswith("NM_"):
+            return raw
+    return ""
+
+
+def _ensure_cds_seq(parsed_data, http_session):
+    """Fetch the CDS when it is missing.
+
+    A RefSeq the user typed, such as NM_018400, is not an Ensembl id. The
+    sequence comes from NCBI so c. positions stay on that transcript.
+    """
+    cds_seq = _clean_cds_seq(parsed_data.get("cds_seq") or "")
+    if cds_seq:
+        parsed_data["cds_seq"] = cds_seq
+        return cds_seq
+    if http_session is None:
+        return ""
+    nm = _nm_accession(parsed_data)
+    if nm:
+        cds_seq = _fetch_ncbi_cds_seq(http_session, nm)
+    if not cds_seq:
+        for key in ("ensembl_transcript_id", "metadome_transcript_id"):
+            cds_seq = _fetch_ensembl_cds_seq(http_session, parsed_data.get(key) or "")
+            if cds_seq:
+                break
+    if cds_seq:
+        parsed_data["cds_seq"] = cds_seq
+    return cds_seq or ""
 
 
 def _stop_lost_cds_and_utr(parsed_data, http_session):
@@ -8559,7 +9281,9 @@ def _splice_viz_focus_window(exons_full, center_rank, neighbor=2, include_rank=N
     hi = min(rmax, cr + int(neighbor))
     if include_rank is not None:
         try:
-            hi = min(rmax, max(hi, int(include_rank)))
+            pinned = int(include_rank)
+            lo = max(rmin, min(lo, pinned))
+            hi = min(rmax, max(hi, pinned))
         except (TypeError, ValueError):
             pass
     subset_raw = [e for e in exons_full if lo <= int(e['rank']) <= hi]
@@ -8654,9 +9378,14 @@ def _junction_align_flat_bases(intron, ag, exon_head, anchor_c, *, ext_first=Fal
         anchor = 0
 
     if not ext_first:
+        # Intron offsets sit above the AG: … c.N−4, c.N−3, then AG at c.N−2/−1.
+        # Numbering the intron as if it ended at c.N−1 duplicated those labels
+        # and pinned splice-loss on the base before the dinucleotide.
         ilen = len(intron)
+        ag_len = len(ag)
+        total = ilen + ag_len
         for i, nt in enumerate(intron):
-            off = ilen - i
+            off = total - i
             bases.append({
                 'nt': nt,
                 'kind': 'intron',
@@ -9532,7 +10261,7 @@ def _junction_align_flat_bases_donor(exon_tail, gt, intron, anchor_c_end, *, win
         hgvs_a = anchor
     for i, nt in enumerate(tail):
         pos = anchor - len(tail) + i + 1
-        bases.append({'nt': nt, 'kind': 'exon', 'hgvs': f'c.{pos}' if pos > 0 else ''})
+        bases.append({'nt': nt, 'kind': 'exon', 'hgvs': f'c.{pos}' if pos else ''})
     for i, nt in enumerate(gt):
         off = win_offset + i
         bases.append({'nt': nt, 'kind': 'splice_gt', 'hgvs': f'c.{hgvs_a}+{off}' if hgvs_a else ''})
@@ -9614,12 +10343,82 @@ def _junction_align_acceptor_intron_flank(parsed_data, cx, win):
         return None, None
 
 
-def _junction_align_apply_donor_deletion(mut_bases, mut_spans, ref_spans, c_dot, anchor_c):
-    """Remove deleted bases on the donor-side pre-mRNA track (c.N…c.N+M del spans).
+def _junction_allele_includes_invariant(c_dot, site):
+    """True when the allele changes a ±1 or ±2 splice base."""
+    text = re.sub(r'\s+', '', str(c_dot or '')).lower()
+    if ':' in text:
+        text = text.rsplit(':', 1)[-1]
+    cj = _canonical_splice_junction_from_hgvs(text)
+    if cj and cj.get('site') == site:
+        try:
+            lo = int(cj.get('offset') or 0)
+            hi = int(cj.get('offset_end') or lo)
+        except (TypeError, ValueError):
+            lo = hi = 0
+        if lo > hi:
+            lo, hi = hi, lo
+        if lo <= 2 and hi >= 1:
+            return True
+    if site == 'donor':
+        edge = re.search(r'c\.(\d+)_\1\+(\d+)del$', text)
+        if edge and int(edge.group(2)) >= 1:
+            return True
+    if site == 'acceptor':
+        edge = re.search(r'c\.(\d+)-(\d+)_\1del$', text)
+        if edge and int(edge.group(2)) <= 2:
+            return True
+    return False
 
-    Handles exon-through-intron ranges (``c.2256_2256+4del``) and intronic-only
-    ranges (``c.2256+1_2256+4del`` / ``c.2256+1_+4del``). Returns
-    ``(applied, splice_loss_index)`` for repositioning the donor-loss marker.
+
+def _junction_align_disrupted_base_index(bases, c_dot, anchor_c, site):
+    """Index of the splice base this allele changes.
+
+    ``c.2281-1G>A`` is the G of the acceptor, not the A at ``c.2281-2``.
+    ``c.4395+2C>T`` is the second base of the donor, not ``c.4395+1``.
+    """
+    text = re.sub(r"\s+", "", str(c_dot or ""))
+    if ":" in text:
+        text = text.rsplit(":", 1)[-1]
+    match = re.search(r"c\.(-?\d+)(\+(\d+)|-(\d+))", text, re.I)
+    if not match:
+        return None
+    try:
+        anchor = int(anchor_c)
+    except (TypeError, ValueError):
+        try:
+            anchor = int(match.group(1))
+        except (TypeError, ValueError):
+            return None
+    if site == "donor" and match.group(3):
+        hgvs = f"c.{anchor}+{int(match.group(3))}"
+    elif site == "acceptor" and match.group(4):
+        hgvs = f"c.{anchor}-{int(match.group(4))}"
+    else:
+        return None
+    idx = _junction_align_bases_hgvs_index(bases, hgvs)
+    return idx if idx >= 0 else None
+
+
+def _junction_align_loss_marker_index(bases, fallback, c_dot, anchor_c, site):
+    hit = _junction_align_disrupted_base_index(bases, c_dot, anchor_c, site)
+    if hit is None:
+        return fallback
+    return hit
+
+
+def _junction_align_mark_deleted_span(bases, start, end):
+    for base in bases[start:end]:
+        base['kind'] = 'deleted'
+
+
+def _junction_align_apply_donor_deletion(mut_bases, mut_spans, ref_spans, c_dot, anchor_c):
+    """Underline a donor-side deletion without shifting the track.
+
+    The reference and mutant rows share one coordinate ruler, so the deleted
+    bases stay in place and are marked deleted. Handles ``c.2256_2256+4del``,
+    ``c.210+5_210+10del``, and ``c.2256+1_+4del``. Returns
+    ``(applied, splice_loss_index)``. The loss index is set only when the
+    deleted span includes the GT.
     """
     c_low = re.sub(r'\s+', '', (c_dot or '').lower())
     if not c_low.endswith('del'):
@@ -9632,30 +10431,35 @@ def _junction_align_apply_donor_deletion(mut_bases, mut_spans, ref_spans, c_dot,
         start_hgvs = f'c.{anc}'
         end_hgvs = f'c.{anc}+{off_hi}'
     else:
-        m_in = re.search(r'c\.(\d+)\+(\d+)_(?:\d+\+)?\+(\d+)del$', c_low)
+        m_in = re.search(r'c\.(\d+)\+(\d+)_(?:\1\+|\+)(\d+)del$', c_low)
         if m_in:
             anc = int(m_in.group(1))
             off_lo = int(m_in.group(2))
             off_hi = int(m_in.group(3))
+            if off_lo > off_hi:
+                off_lo, off_hi = off_hi, off_lo
             start_hgvs = f'c.{anc}+{off_lo}'
             end_hgvs = f'c.{anc}+{off_hi}'
     if not start_hgvs:
         return False, None
     i0 = _junction_align_bases_hgvs_index(mut_bases, start_hgvs)
     i1 = _junction_align_bases_hgvs_index(mut_bases, end_hgvs)
-    if i0 < 0 or i1 < i0:
+    if i0 < 0 or i1 < 0:
         return False, None
+    if i0 > i1:
+        i0, i1 = i1, i0
     n_del = i1 - i0 + 1
     label = f'{n_del} nt deleted ({start_hgvs}…{end_hgvs})'
+    span = {'start': i0, 'end': i1 + 1, 'kind': 'variant', 'label': label}
     if ref_spans is not None:
-        ref_spans.append({'start': i0, 'end': i1 + 1, 'kind': 'variant', 'label': label})
-    mut_spans.append({'start': i0, 'end': i1 + 1, 'kind': 'variant', 'label': label})
-    gt_idx = _junction_align_bases_hgvs_index(mut_bases, f'c.{anchor_c}+1')
-    loss_idx = gt_idx if gt_idx >= 0 else i0
-    del mut_bases[i0:i1 + 1]
-    if loss_idx > i0:
-        loss_idx = i0
-    return True, loss_idx
+        ref_spans.append(dict(span))
+    mut_spans.append(dict(span))
+    _junction_align_mark_deleted_span(mut_bases, i0, i1 + 1)
+    gt1 = _junction_align_bases_hgvs_index(mut_bases, f'c.{anchor_c}+1')
+    gt2 = _junction_align_bases_hgvs_index(mut_bases, f'c.{anchor_c}+2')
+    if any(i0 <= idx <= i1 for idx in (gt1, gt2) if idx >= 0):
+        return True, gt1 if gt1 >= 0 else i0
+    return True, None
 
 
 def _junction_align_apply_insertion(mut_bases, mut_spans, c_low):
@@ -9747,9 +10551,30 @@ def _junction_align_apply_dup(mut_bases, mut_spans, c_dot, parsed_data=None, *, 
     return True
 
 
+def _junction_align_apply_exonic_substitution(mut_bases, mut_spans, c_dot):
+    """Paint a coding SNV (c.4258G>A) onto the exon base of a junction track."""
+    text = re.sub(r'\s+', '', str(c_dot or ''))
+    if ':' in text:
+        text = text.rsplit(':', 1)[-1]
+    match = re.search(r'c\.(\d+)([ACGT])>([ACGT])$', text, re.I)
+    if not match:
+        return False
+    hgvs = f'c.{int(match.group(1))}'
+    ref, alt = match.group(2).upper(), match.group(3).upper()
+    index = _junction_align_bases_hgvs_index(mut_bases, hgvs)
+    if index < 0:
+        return False
+    mut_bases[index]['nt'] = alt
+    mut_bases[index]['kind'] = 'variant'
+    mut_spans.append({
+        'start': index, 'end': index + 1, 'kind': 'variant', 'label': f'{ref}>{alt}',
+    })
+    return True
+
+
 def _junction_align_apply_substitution(mut_bases, mut_spans, c_low, parsed_data=None):
     """Apply a single-base SNV to the mutant track (e.g. c.4755+1G>A → show A not G)."""
-    m = re.search(r'c\.(\d+)(\+(\d+)|-(\d+))([acgtn])>([acgtn])', c_low)
+    m = re.search(r'c\.(-?\d+)(\+(\d+)|-(\d+))([acgtn])>([acgtn])', c_low)
     if not m:
         return False
     anchor = m.group(1)
@@ -10021,6 +10846,10 @@ def _pack_junction_cryptic_align_ctx(
                 })
 
         canon_ag_idx = len(intron_pre_mut)
+        loss_idx = _junction_align_loss_marker_index(
+            mut_bases, canon_ag_idx,
+            (parsed_data or {}).get('c_dot'), anchor_c, 'acceptor',
+        )
         mut_markers = []
         canon_ag_lost = (ag_mut_canon or '').upper() != (ag_ref or '').upper()
         if cryptic_site_pos >= 0 and cryptic_site_pos < canon_ag:
@@ -10032,7 +10861,7 @@ def _pack_junction_cryptic_align_ctx(
             )
             if 0 <= ci < len(intron_pre_mut) and ci != canon_ag_idx:
                 mut_markers.append({'index': ci, 'kind': 'splice_gain', 'label': 'cryptic AG used'})
-                mut_markers.append({'index': canon_ag_idx, 'kind': 'splice_loss', 'label': 'canonical AG lost'})
+                mut_markers.append({'index': loss_idx, 'kind': 'splice_loss', 'label': 'canonical AG lost'})
                 mut_bases = _junction_align_mark_intronic_splice_dinucs(
                     mut_bases, is_donor=False, primary_gain_idx=ci,
                     intron_start=0, intron_end=canon_ag_idx + 1,
@@ -10041,7 +10870,7 @@ def _pack_junction_cryptic_align_ctx(
             else:
                 mut_markers.append({'index': canon_ag_idx, 'kind': 'splice_ag', 'label': 'canonical AG'})
         elif canon_ag_lost:
-            mut_markers.append({'index': canon_ag_idx, 'kind': 'splice_loss', 'label': 'canonical AG lost'})
+            mut_markers.append({'index': loss_idx, 'kind': 'splice_loss', 'label': 'canonical AG lost'})
         else:
             mut_markers.append({'index': canon_ag_idx, 'kind': 'splice_ag', 'label': 'canonical AG'})
         mut_markers.append({
@@ -10167,9 +10996,13 @@ def _pack_junction_cryptic_align_ctx(
                 mut_spans.append({'start': vi, 'end': vi + 1, 'kind': 'variant', 'label': 'variant'})
         _gt_is_cryptic = gt_mut != canon_gt
         canon_gt_idx = len(exon_tail_mut)
+        loss_idx = _junction_align_loss_marker_index(
+            mut_bases, canon_gt_idx,
+            (parsed_data or {}).get('c_dot'), anchor_c, 'donor',
+        )
         mut_markers = [
             {
-                'index': canon_gt_idx,
+                'index': loss_idx,
                 'kind': 'splice_loss',
                 'label': 'canonical GT lost (donor loss)',
             },
@@ -10556,7 +11389,7 @@ def _junction_align_payload_from_ctx(parsed_data, ctx, outcome_co, *, extra_prod
             tracks.append(ep)
 
     ruler = _junction_align_ruler_ticks(ref_bases, every=10)
-    return {
+    payload = {
         'eligible': True,
         'title': f'{gene} {c_dot}'.strip(),
         'anchor_hgvs': f'c.{anchor_c}',
@@ -10566,6 +11399,9 @@ def _junction_align_payload_from_ctx(parsed_data, ctx, outcome_co, *, extra_prod
         'ruler': ruler,
         'legend': _junction_align_legend(tracks),
     }
+    if ctx.get('junction_exon'):
+        payload['junction_exon'] = ctx.get('junction_exon')
+    return payload
 
 
 def _junction_align_extra_deep_intronic_products(parsed_data, exon_head, anchor_c, dn_rank, tracks):
@@ -11454,6 +12290,46 @@ def _junction_align_region_dna(text, strand, need):
     return seq[: int(need)]
 
 
+def _junction_align_exon_edge(parsed_data, cx, n, edge):
+    """Transcript-orientation bases at one end of exon ``cx``.
+
+    ``edge='donor'`` is the last ``n`` bp (immediately before GT).
+    ``edge='acceptor'`` is the first ``n`` bp (immediately after AG).
+    """
+    try:
+        chrom = (parsed_data.get('transcript_chrom') or cx.get('chr') or '').strip()
+        strand = int(parsed_data.get('transcript_strand') or 1)
+        e_start = int(cx.get('start') or 0)
+        e_end = int(cx.get('end') or 0)
+        span = int(n or 0)
+    except (TypeError, ValueError):
+        return None
+    if not chrom or e_start <= 0 or e_end < e_start or span <= 0 or http_session is None:
+        return None
+    span = min(span, e_end - e_start + 1)
+    try:
+        if edge == 'donor':
+            if strand == -1:
+                lo, hi = e_start, e_start + span - 1
+            else:
+                lo, hi = e_end - span + 1, e_end
+        else:
+            if strand == -1:
+                lo, hi = e_end - span + 1, e_end
+            else:
+                lo, hi = e_start, e_start + span - 1
+        if lo < 1 or hi < lo:
+            return None
+        url = f'https://rest.ensembl.org/sequence/region/human/{chrom}:{lo}..{hi}:1?content-type=text/plain'
+        r = http_session.get(url, timeout=60)
+        if getattr(r, 'status_code', 0) != 200:
+            return None
+        return _junction_align_region_dna(getattr(r, 'text', None), strand, span)
+    except Exception as exc:
+        print(f"[junction-align] exon edge fetch failed: {exc}")
+        return None
+
+
 def _junction_align_donor_intron_flank(parsed_data, cx, win):
     """Real genomic donor dinucleotide + downstream intron bases for the 5′ donor
     of coding exon ``cx``.
@@ -11472,7 +12348,7 @@ def _junction_align_donor_intron_flank(parsed_data, cx, win):
     except (TypeError, ValueError):
         return None, None
     need = 2 + int(win or 0)
-    if not chrom or e_start <= 0 or e_end <= 0 or need <= 2:
+    if not chrom or e_start <= 0 or e_end <= 0 or need <= 2 or http_session is None:
         return None, None
     try:
         if strand == -1:
@@ -11573,7 +12449,7 @@ def _junction_align_payload_exon_skip_loss(parsed_data):
         if applied_del:
             donor_loss_idx = loss_idx
         elif _junction_align_apply_insertion(mut_bases, mut_spans, c_low):
-            pass
+            donor_loss_idx = donor_loss_idx if _junction_allele_includes_invariant(c_dot, 'donor') else None
         elif _junction_align_apply_dup(
             mut_bases, mut_spans, c_dot, parsed_data, is_donor=True, ref_spans=ref_spans,
         ):
@@ -11581,8 +12457,18 @@ def _junction_align_payload_exon_skip_loss(parsed_data):
             alt = str(parsed_data.get('alt') or '').upper()
             if ref and alt and len(alt) > len(ref) and alt.startswith(ref):
                 dup_seq = alt[len(ref):]
+            donor_loss_idx = donor_loss_idx if _junction_allele_includes_invariant(c_dot, 'donor') else None
         elif _junction_align_apply_substitution(mut_bases, mut_spans, c_low, parsed_data):
-            pass
+            hit = _junction_align_disrupted_base_index(mut_bases, c_dot, anchor_c, 'donor')
+            if hit is not None:
+                donor_loss_idx = hit
+            donor_loss_idx = donor_loss_idx if _junction_allele_includes_invariant(c_dot, 'donor') else None
+        elif _junction_align_apply_exonic_substitution(mut_bases, mut_spans, c_dot):
+            hit = _junction_align_bases_hgvs_index(mut_bases, f'c.{anchor_c}')
+            if hit >= 0:
+                donor_loss_idx = hit
+        elif not _junction_allele_includes_invariant(c_dot, 'donor'):
+            donor_loss_idx = None
         up_tail = cds[max(0, ts - 1 - 10):ts - 1] if ts > 1 else ''
         dn_head = cds[te:min(len(cds), te + 14)]
         product_bases = []
@@ -11606,15 +12492,23 @@ def _junction_align_payload_exon_skip_loss(parsed_data):
             'ref_spans': ref_spans,
             'mut_bases': mut_bases,
             'mut_spans': mut_spans,
-            'mut_markers': [
-                {'index': donor_loss_idx, 'kind': 'splice_loss',
-                 'label': f'5′ donor lost → E{skip_rank} skipped'},
-            ],
+            'mut_markers': (
+                [{
+                    'index': donor_loss_idx,
+                    'kind': 'splice_loss',
+                    'label': f'5′ donor lost → E{skip_rank} skipped',
+                }]
+                if donor_loss_idx is not None else []
+            ),
             'dup_seq': dup_seq or None,
             'product_bases': product_bases,
             'product_spans': product_spans,
             'product_title': f'Whole-exon skip — E{skip_rank} removed',
-            'mut_title': 'Mutant pre-mRNA (donor / intronic disruption)',
+            'mut_title': (
+                'Mutant pre-mRNA (donor / intronic disruption)'
+                if donor_loss_idx is not None else 'Mutant pre-mRNA'
+            ),
+            'junction_exon': skip_rank,
         }
     else:
         anchor_c = ts
@@ -11632,13 +12526,18 @@ def _junction_align_payload_exon_skip_loss(parsed_data):
             try:
                 off_lo = int(m_del.group(1))
                 off_hi = int(m_del.group(2))
+                if off_lo > off_hi:
+                    off_lo, off_hi = off_hi, off_lo
                 i0 = _junction_align_bases_hgvs_index(mut_bases, f'c.{anchor_c}-{off_hi}')
                 i1 = _junction_align_bases_hgvs_index(mut_bases, f'c.{anchor_c}-{off_lo}')
                 if i0 >= 0 and i1 >= i0:
-                    mut_spans.append({
+                    span = {
                         'start': i0, 'end': i1 + 1, 'kind': 'variant',
-                        'label': f'{off_hi - off_lo + 1} nt intronic deletion',
-                    })
+                        'label': f'{i1 - i0 + 1} nt intronic deletion',
+                    }
+                    mut_spans.append(span)
+                    ref_spans.append(dict(span))
+                    _junction_align_mark_deleted_span(mut_bases, i0, i1 + 1)
             except (TypeError, ValueError):
                 pass
         else:
@@ -11650,13 +12549,20 @@ def _junction_align_payload_exon_skip_loss(parsed_data):
                     alt = str(parsed_data.get('alt') or '').upper()
                     if ref and alt and len(alt) > len(ref) and alt.startswith(ref):
                         dup_seq = alt[len(ref):]
+        exonic_hit = False
         if not mut_spans:
-            _junction_align_apply_substitution(mut_bases, mut_spans, c_low, parsed_data)
-        # Acceptor disruption marker → the AG (c.N-2); recompute after any
-        # insertion may have shifted indices.
-        _ag_idx = _junction_align_bases_hgvs_index(mut_bases, f'c.{anchor_c}-2')
-        if _ag_idx < 0:
-            _ag_idx = len(intron_seq)
+            if not _junction_align_apply_substitution(mut_bases, mut_spans, c_low, parsed_data):
+                exonic_hit = _junction_align_apply_exonic_substitution(mut_bases, mut_spans, c_dot)
+        # The red loss cell is the base the allele changes (c.N-1 or c.N-2).
+        # An exonic edge SNV changes the first exon base, not the AG itself.
+        if exonic_hit:
+            _ag_idx = _junction_align_bases_hgvs_index(mut_bases, f'c.{anchor_c}')
+            if _ag_idx < 0:
+                _ag_idx = len(intron_seq)
+        else:
+            _ag_idx = _junction_align_loss_marker_index(
+                mut_bases, len(intron_seq), c_dot, anchor_c, 'acceptor',
+            )
         up_tail = cds[max(0, ts - 1 - 14):ts - 1] if ts > 1 else ''
         dn_head = cds[te:min(len(cds), te + 10)]
         product_bases = []
@@ -11679,15 +12585,24 @@ def _junction_align_payload_exon_skip_loss(parsed_data):
             'ref_spans': ref_spans,
             'mut_bases': mut_bases,
             'mut_spans': mut_spans,
-            'mut_markers': [
-                {'index': _ag_idx, 'kind': 'splice_loss',
-                 'label': f'3′ acceptor lost → E{skip_rank} skipped'},
-            ],
+            'mut_markers': (
+                [{
+                    'index': _ag_idx,
+                    'kind': 'splice_loss',
+                    'label': f'3′ acceptor lost → E{skip_rank} skipped',
+                }]
+                if exonic_hit or _junction_allele_includes_invariant(c_dot, 'acceptor') else []
+            ),
             'dup_seq': dup_seq or None,
             'product_bases': product_bases,
             'product_spans': product_spans,
             'product_title': f'Whole-exon skip — E{skip_rank} removed',
-            'mut_title': 'Mutant pre-mRNA (acceptor / intronic disruption)',
+            'mut_title': (
+                'Mutant pre-mRNA (acceptor / intronic disruption)'
+                if exonic_hit or _junction_allele_includes_invariant(c_dot, 'acceptor')
+                else 'Mutant pre-mRNA'
+            ),
+            'junction_exon': skip_rank,
         }
 
     outcome_co = _junction_align_skip_outcome_co(parsed_data, cx_skip)
@@ -11695,8 +12610,96 @@ def _junction_align_payload_exon_skip_loss(parsed_data):
         ctx['product_track_origin_cds_0based'] = _junction_align_track_origin_from_bases(
             ctx.get('product_bases'),
         )
-    payload = _junction_align_payload_from_ctx(parsed_data, ctx, outcome_co)
+    opposite = _junction_align_same_exon_opposite_loss_tracks(
+        parsed_data,
+        'donor' if is_donor_side else 'acceptor',
+        cx_skip,
+    )
+    payload = _junction_align_payload_from_ctx(
+        parsed_data, ctx, outcome_co, extra_products=opposite,
+    )
     return payload
+
+
+def _junction_align_opposite_premrna(parsed_data, cx_skip, side, score, dp):
+    """Pre-mRNA of the other splice site when that loss is the same exon skip."""
+    cds = (parsed_data.get('cds_seq') or '').upper()
+    try:
+        skip_rank = int(cx_skip.get('anatomical_rank') or 0)
+        ts = int(cx_skip.get('start_cds') or 0)
+        te = int(cx_skip.get('end_cds') or 0)
+    except (TypeError, ValueError):
+        return None
+    if skip_rank < 1 or ts < 1 or te < ts or not cds:
+        return None
+    win = 12
+    if side == 'acceptor':
+        exon_head = cds[ts - 1:min(len(cds), ts - 1 + 14)]
+        real_ag, real_intron = _junction_align_acceptor_intron_flank(parsed_data, cx_skip, win)
+        ag_seq = real_ag if (real_ag and len(real_ag) == 2) else 'AG'
+        intron_seq = real_intron if real_intron else ('n' * win)
+        bases = _junction_align_flat_bases_acceptor(intron_seq, ag_seq, exon_head, ts)
+        loss_idx = len(intron_seq)
+        label = f'canonical AG lost (DS_AL {score:.2f} at Δ{dp:+d})'
+        title = 'Mutant pre-mRNA (acceptor loss corroborates the same exon skip)'
+        track_id = 'mutant_acceptor_corroborating'
+    else:
+        exon_tail = cds[max(0, te - 14):te]
+        real_gt, real_intron = _junction_align_donor_intron_flank(parsed_data, cx_skip, win)
+        gt_seq = real_gt if (real_gt and len(real_gt) == 2) else 'GT'
+        intron_seq = real_intron if real_intron else ('n' * win)
+        bases = _junction_align_flat_bases_donor(exon_tail, gt_seq, intron_seq, te)
+        loss_idx = len(exon_tail)
+        label = f'canonical GT lost (DS_DL {score:.2f} at Δ{dp:+d})'
+        title = 'Mutant pre-mRNA (donor loss corroborates the same exon skip)'
+        track_id = 'mutant_donor_corroborating'
+    if not bases or loss_idx >= len(bases):
+        return None
+    return {
+        'id': track_id,
+        'title': title,
+        'kind': 'sequence',
+        'bases': bases,
+        'spans': [],
+        'markers': [{'index': loss_idx, 'kind': 'splice_loss', 'label': label}],
+    }
+
+
+def _junction_align_same_exon_opposite_loss_tracks(parsed_data, primary_side, cx_skip):
+    """Second mechanism view when the other site's loss skips this same exon."""
+    if primary_side == 'donor':
+        score_key, dp_key, opposite = 'spliceai_ds_al', 'spliceai_dp_al', 'acceptor'
+        title_side = 'acceptor loss'
+    elif primary_side == 'acceptor':
+        score_key, dp_key, opposite = 'spliceai_ds_dl', 'spliceai_dp_dl', 'donor'
+        title_side = 'donor loss'
+    else:
+        return []
+    try:
+        score = float(parsed_data.get(score_key) or 0.0)
+    except (TypeError, ValueError):
+        return []
+    if not _spliceai_two_decimal_meets(score, SPLICEAI_RECONCILE_MIN):
+        return []
+    dp = _parse_spliceai_dp(parsed_data.get(dp_key))
+    if dp is None or abs(dp) <= 2:
+        return []
+    premrna = _junction_align_opposite_premrna(parsed_data, cx_skip, opposite, score, dp)
+    try:
+        skip_rank = int(cx_skip.get('anatomical_rank') or 0)
+    except (TypeError, ValueError):
+        skip_rank = 0
+    product = _junction_align_exon_skip_product_track(
+        parsed_data,
+        cx_skip,
+        track_id=f'exon_skip_via_{opposite}',
+        title=f'Same product via {title_side} (DS_{"AL" if opposite == "acceptor" else "DL"} {score:.2f} at Δ{dp:+d})',
+        note=(
+            f'Same E{skip_rank} skip. This {title_side} is a second view of that product, '
+            f'not a separate isoform.'
+        ),
+    )
+    return [track for track in (premrna, product) if track]
 
 
 def _junction_align_whole_exon_skip_product_parts(parsed_data, cx_skip):
@@ -12050,7 +13053,9 @@ def _junction_align_mark_intronic_splice_dinucs(
         n1 = (out[i + 1].get('nt') or '').upper()
         if n0 + n1 != dinuc:
             continue
-        if (out[i].get('kind') or '') in ('exon', 'exon_deleted', 'deleted'):
+        if (out[i].get('kind') or '') in ('exon', 'exon_deleted', 'deleted', 'variant'):
+            continue
+        if (out[i + 1].get('kind') or '') in ('exon', 'exon_deleted', 'deleted', 'variant'):
             continue
         out[i] = dict(out[i], kind=splice_kind)
         out[i + 1] = dict(out[i + 1], kind=splice_kind)
@@ -12104,8 +13109,13 @@ def _junction_align_cryptic_gain_on_exon_skip_mutant(mut_tr, ctx, parsed_data, c
         gain_lbl = 'cryptic AG gained'
         gain_kind = 'splice_ag'
 
+    loss_idx = _junction_align_loss_marker_index(
+        mut_bases, canon_idx,
+        (parsed_data or {}).get('c_dot'), anchor_c,
+        'donor' if is_don else 'acceptor',
+    )
     markers = [{
-        'index': min(max(canon_idx, 0), max(len(mut_bases) - 1, 0)),
+        'index': min(max(loss_idx, 0), max(len(mut_bases) - 1, 0)),
         'kind': 'splice_loss',
         'label': loss_lbl,
     }]
@@ -12530,12 +13540,130 @@ def _normalize_deep_intronic_acceptor_outcomes(parsed_data):
     return changed
 
 
+def _junction_align_utr_locus(parsed_data):
+    """Genomic span of the variant mRNA exon when the allele is upstream of the ATG."""
+    try:
+        rank = int(parsed_data.get('variant_exon') or parsed_data.get('snpeff_exon_rank') or 0)
+    except (TypeError, ValueError):
+        return None
+    if rank <= 0:
+        return None
+    for row in parsed_data.get('mrna_exons') or []:
+        try:
+            if int(row.get('rank') or 0) != rank:
+                continue
+            start = int(row.get('start') or 0)
+            end = int(row.get('end') or 0)
+        except (TypeError, ValueError):
+            continue
+        if start <= 0 or end < start:
+            continue
+        return {
+            'chr': row.get('chr') or parsed_data.get('transcript_chrom'),
+            'start': start,
+            'end': end,
+            'anatomical_rank': rank,
+        }
+    return None
+
+
+def _junction_align_payload_utr_junction(parsed_data):
+    """Junction map for a 5′ UTR donor or acceptor (c.-N+k / c.-N-k).
+
+    The skipped exon is not in the CDS, so the coding-exon skip map cannot
+    draw it. The track is the UTR exon edge, the GT/AG, and the intron flank.
+    """
+    out = {'eligible': False, 'reason': ''}
+    c_dot = (parsed_data.get('c_dot') or '').strip()
+    match = re.search(r'c\.(-?\d+)([+-])(\d+)([ACGT])>([ACGT])', c_dot, re.I)
+    if not match:
+        out['reason'] = 'Not a 5′ UTR junction substitution.'
+        return out
+    anchor = int(match.group(1))
+    sign = match.group(2)
+    if anchor >= 1:
+        out['reason'] = 'Coding junction uses the exon-skip map.'
+        return out
+    locus = _junction_align_utr_locus(parsed_data)
+    if not locus:
+        out['reason'] = 'UTR exon coordinates unavailable for junction alignment.'
+        return out
+    win = 12
+    rank = int(locus['anatomical_rank'])
+    if sign == '+':
+        tail = _junction_align_exon_edge(parsed_data, locus, 14, 'donor') or ''
+        gt, intron = _junction_align_donor_intron_flank(parsed_data, locus, win)
+        gt_seq = gt if (gt and len(gt) == 2) else 'GT'
+        intron_seq = intron if intron else ('n' * win)
+        ref_bases = []
+        for index, nt in enumerate(tail):
+            pos = anchor - (len(tail) - 1 - index)
+            ref_bases.append({'nt': nt, 'kind': 'exon', 'hgvs': f'c.{pos}'})
+        for index, nt in enumerate(gt_seq):
+            ref_bases.append({'nt': nt, 'kind': 'splice_gt', 'hgvs': f'c.{anchor}+{index + 1}'})
+        for index, nt in enumerate(intron_seq):
+            ref_bases.append({'nt': nt, 'kind': 'intron', 'hgvs': f'c.{anchor}+{index + 3}'})
+        layout = 'donor_junction'
+        loss_idx = len(tail)
+        loss_label = f'5′ donor lost → E{rank} skipped'
+        loss_site = 'donor'
+    else:
+        head = _junction_align_exon_edge(parsed_data, locus, 14, 'acceptor') or ''
+        ag, intron = _junction_align_acceptor_intron_flank(parsed_data, locus, win)
+        ag_seq = ag if (ag and len(ag) == 2) else 'AG'
+        intron_seq = intron if intron else ('n' * win)
+        ref_bases = []
+        for index, nt in enumerate(intron_seq):
+            off = len(intron_seq) - index + 2
+            ref_bases.append({'nt': nt, 'kind': 'intron', 'hgvs': f'c.{anchor}-{off}'})
+        for index, nt in enumerate(ag_seq):
+            ref_bases.append({'nt': nt, 'kind': 'splice_ag', 'hgvs': f'c.{anchor}-{2 - index}'})
+        for index, nt in enumerate(head):
+            ref_bases.append({'nt': nt, 'kind': 'exon', 'hgvs': f'c.{anchor + index}'})
+        layout = 'acceptor_junction'
+        loss_idx = len(intron_seq)
+        loss_label = f'3′ acceptor lost → E{rank} skipped'
+        loss_site = 'acceptor'
+    mut_bases = [dict(base) for base in ref_bases]
+    mut_spans = []
+    _junction_align_apply_substitution(mut_bases, mut_spans, c_dot.lower(), parsed_data)
+    loss_idx = _junction_align_loss_marker_index(
+        mut_bases, loss_idx, c_dot, anchor, loss_site,
+    )
+    touches = _junction_allele_includes_invariant(c_dot, loss_site)
+    first_coding = parsed_data.get('first_coding_exon_rank')
+    met_note = f' Met stays on E{first_coding}.' if first_coding else ''
+    ctx = {
+        'layout': layout,
+        'anchor_c': anchor,
+        'exon_rank': rank,
+        'upstream_exon': max(0, rank - 1),
+        'ref_bases': ref_bases,
+        'ref_spans': [],
+        'mut_bases': mut_bases,
+        'mut_spans': mut_spans,
+        'mut_markers': (
+            [{'index': loss_idx, 'kind': 'splice_loss', 'label': loss_label}]
+            if touches else []
+        ),
+        'product_bases': [],
+        'product_title': f'UTR exon E{rank} skip — start codon unchanged.{met_note}',
+        'mut_title': 'Mutant pre-mRNA',
+        'junction_exon': rank,
+    }
+    return _junction_align_payload_from_ctx(parsed_data, ctx, {})
+
+
 def _build_junction_align_payload(parsed_data):
     """
     Nucleotide-level junction alignment for cryptic splice, deep intronic,
     and canonical whole-exon skip products.
     """
     out = {'eligible': False, 'reason': ''}
+    if parsed_data.get('pre_atg_splice_donor') or parsed_data.get('pre_atg_splice_acceptor'):
+        utr_payload = _junction_align_payload_utr_junction(parsed_data)
+        if utr_payload.get('eligible'):
+            return utr_payload
     cds = (parsed_data.get('cds_seq') or '').upper()
     coding_exons = parsed_data.get('coding_exons') or []
     if not cds or not coding_exons:
@@ -13349,6 +14477,15 @@ def _build_splice_viz_payload(parsed_data):
             _first_coding = 0
         if _first_coding >= 1:
             start_codon_exon_rank = _first_coding + (0 if di_pre_atg_utr else _viz_rank_offset)
+    if start_codon_exon_rank:
+        focus_primary = _splice_viz_focus_window(
+            exons_full, tr, neigh, include_rank=start_codon_exon_rank,
+        )
+        focus_junction = focus_primary
+        if sec_rank is not None:
+            focus_secondary = _splice_viz_focus_window(
+                exons_full, sec_rank, neigh, include_rank=start_codon_exon_rank,
+            )
 
     ptc_loc_kind, ptc_loc_label, ptc_loc_detail = _viz_ptc_loc_from_outcome(co_pri or co)
     skip_ptc_kind, skip_ptc_label, skip_ptc_detail = None, None, None

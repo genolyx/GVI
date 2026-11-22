@@ -50,6 +50,10 @@ def test_vep_query_keeps_transcript_version():
     assert _vep_hgvs_query("NM_000827.4", "c.100A>G", "GRIA1") == "NM_000827.4:c.100A>G"
     assert _vep_hgvs_query("NM_000061.3", "C.1142DEL", "BTK") == "NM_000061.3:c.1142del"
     assert _vep_hgvs_query("NM_001326320.2", "c.-56+1G>T", "CELF2") == "NM_001326320.2:c.-56+1G>T"
+    assert _vep_hgvs_query("NM_001326320.2", "..-56+1G>T", "CELF2") == "NM_001326320.2:c.-56+1G>T"
+    assert _normalize_dna_hgvs_prefix(".-56+1G>T") == "c.-56+1G>T"
+    assert _normalize_dna_hgvs_prefix("c..-56+1G>T") == "c.-56+1G>T"
+    assert _normalize_dna_hgvs_prefix("c.100A>G") == "c.100A>G"
     assert _vep_hgvs_query("", "n.109G>T", "RNU4-2") == "RNU4-2:n.109G>T"
 
 
@@ -65,16 +69,29 @@ def test_moved_locus_clears_broad_spliceai():
     assert pasted["spliceai_ds_dl"] == 0.5
 
 
-def test_vep_attempts_skip_gene_when_accession_requested():
+def test_vep_attempts_keep_version_and_leave_gene_last():
     attempts = vep_hgvs_attempt_list(
         "NM_001326320.2", "c.-56+1G>T", "CELF2", "ENST00000360900"
     )
     assert attempts == [
         "NM_001326320.2:c.-56+1G>T",
-        "NM_001326320:c.-56+1G>T",
         "ENST00000360900:c.-56+1G>T",
+        "CELF2:c.-56+1G>T",
     ]
-    assert not any(q.startswith("CELF2:") for q in attempts)
+    assert "NM_001326320:c.-56+1G>T" not in attempts
+    assert attempts[-1].startswith("CELF2:")
+    versionless = vep_hgvs_attempt_list(
+        "NM_001326320", "c.-56+1G>T", "CELF2", "ENST00000360900.3"
+    )
+    assert versionless[:5] == [
+        "NM_001326320.2:c.-56+1G>T",
+        "NM_001326320.1:c.-56+1G>T",
+        "NM_001326320.3:c.-56+1G>T",
+        "NM_001326320.4:c.-56+1G>T",
+        "NM_001326320.5:c.-56+1G>T",
+    ]
+    assert versionless[-2] == "ENST00000360900.3:c.-56+1G>T"
+    assert versionless[-1] == "CELF2:c.-56+1G>T"
     assert vep_hgvs_attempt_list("", "c.100A>G", "GRIA1") == ["GRIA1:c.100A>G"]
 
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { ensemblMapUrl, parseEnsemblMap, resolveEngineBuild } from "./liftover";
+import { ensemblMapUrl, grch38ForwardAllele, parseEnsemblMap, resolveEngineBuild } from "./liftover";
 
 const BRCA1_PAYLOAD = {
   mappings: [
@@ -33,6 +33,43 @@ describe("GRCh37 → GRCh38 liftover", () => {
   it("rejects an empty mapping rather than inventing a coordinate", () => {
     expect(parseEnsemblMap({ mappings: [] }, { chromosome: "1", position: 100 }).ok).toBe(false);
     expect(parseEnsemblMap({}, { chromosome: "1", position: 100 }).ok).toBe(false);
+  });
+
+  it("keeps a GRCh38 allele and uses the lifted base for GRCh37", () => {
+    expect(
+      grch38ForwardAllele({
+        referenceBuild: "GRCh38",
+        chromosome: "chr1",
+        position: 37632363,
+        referenceAllele: "c",
+        alternateAllele: "g",
+      })
+    ).toEqual({ chrom: "1", pos: 37632363, ref: "C", alt: "G" });
+    expect(
+      grch38ForwardAllele({
+        referenceBuild: "GRCh37",
+        chromosome: "1",
+        position: 38098035,
+        referenceAllele: "C",
+        alternateAllele: "G",
+        lifted: {
+          chromosome: "1",
+          position: 37632363,
+          source: "ensembl_map",
+          from: { build: "GRCh37", chromosome: "1", position: 38098035 },
+        },
+      })
+    ).toEqual({ chrom: "1", pos: 37632363, ref: "C", alt: "G" });
+    expect(
+      grch38ForwardAllele({
+        referenceBuild: "GRCh37",
+        chromosome: "1",
+        position: 38098035,
+        referenceAllele: "C",
+        alternateAllele: "G",
+        lifted: null,
+      })
+    ).toBeNull();
   });
 
   it("leaves a GRCh38 variant untouched", async () => {

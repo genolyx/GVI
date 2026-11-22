@@ -21,9 +21,10 @@ declare global {
 
 const SCRIPTS = [
   "/samvc/splice-viz.js?v=utr-donor-skip",
-  "/samvc/junction-align-viz.js?v=collagen-aa",
+  "/samvc/junction-align-viz.js?v=junction-allele",
   "/samvc/copy-paste-builder.js?v=gain-math",
-  "/samvc/classifier-parsed-panel.js?v=junction-del-cdot",
+  "/samvc/sequence-map-viz.js?v=sequence-map-fs-product",
+  "/samvc/classifier-parsed-panel.js?v=lof-trunc-pill",
 ];
 
 let scriptsPromise: Promise<void> | null = null;
@@ -106,8 +107,15 @@ export function SamVcPanel({ document }: { document: CurationDocument }) {
           const haplo = String(result.parsed_data?.clingen_haplo_score ?? "").trim();
           const clingenScore = haplo && haplo.toUpperCase() !== "N/A" ? Number.parseInt(haplo, 10) : null;
           const placeholder = "Mechanism treated as <b>Unknown</b> for PVS1.";
+          const truncLof = String(result.parsed_data?.disease_mechanism_citation ?? "")
+            === "ClinVar truncating P/LP (ClinGen HI is not 3)";
           if (clingenScore === 3) {
             summary = summary.replace(placeholder, "Loss of function (ClinGen haploinsufficiency score 3).");
+          } else if (truncLof) {
+            summary = summary.replace(
+              placeholder,
+              "Mechanism set to <b>LOF</b> from other ClinVar truncating P/LP variants.",
+            );
           } else if (clingenScore == null || Number.isNaN(clingenScore)) {
             summary = summary.replace(placeholder, "Mechanism unknown — look up.");
           } else {

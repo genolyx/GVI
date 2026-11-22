@@ -353,10 +353,11 @@ def _allele_nomenclature_aliases_for_hit(
     maps,
     native_refseq: str = "",
 ) -> list:
-    """Isoform labels expanded from the curated-frame display.
+    """Native spelling when the record is not already the curated name.
 
-    The native HGMD/ClinVar numbering is first when it differs. Other transcripts
-    are shifted once from the curated c./p., never from the native short-NM c.
+    A different c. or p. on the HGMD/ClinVar row is the name that record uses.
+    Other transcripts are not generated from isoform maps. A paper that writes
+    a different transcript allele is added by the HGMD lookup.
     """
     bits = []
     seen = set()
@@ -377,18 +378,8 @@ def _allele_nomenclature_aliases_for_hit(
         or protein_anchor(native_p) != protein_anchor(display_p)
     ):
         add(_format_tx_hgvs(native_refseq, native_c, native_p))
-    for item in maps or []:
-        if not isinstance(item, dict):
-            continue
-        delta = item.get("cds_delta")
-        if not isinstance(delta, int) or coding_anchor(display_c) is None:
-            continue
-        alt_c = _shift_cdot(display_c, delta)
-        aa_delta = item.get("aa_delta")
-        alt_p = _shift_protein(display_p, aa_delta) if isinstance(aa_delta, int) else ""
-        add(_format_tx_hgvs(item.get("refseq") or "", alt_c, alt_p))
-    # curated_refseq is the display frame; do not emit it as an alias of itself.
-    _ = curated_refseq
+    # Isoform maps still project the residue. They are not a list of papers.
+    _ = (curated_refseq, maps)
     return bits
 
 

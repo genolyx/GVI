@@ -760,6 +760,13 @@ export const casesRouter = router({
           panelName: cases.panelName,
           status: cases.status,
           updatedAt: cases.updatedAt,
+          variantCount: sql<number>`(
+            select count(*)::int
+            from ${variants}
+            where ${variants.organizationId} = ${cases.organizationId}
+              and ${variants.caseId} = ${cases.id}
+              and ${variants.heldReason} is null
+          )`,
         })
         .from(cases)
         .innerJoin(

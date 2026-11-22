@@ -33,11 +33,57 @@ class EnsemblCurlSession:
                 merged[k] = v
         return merged
 
-    def _curl_ensembl(self, url, headers=None, timeout=30):
+    def _request_timeout(self, timeout):
+        """Keep a short connect wait. A dead address must not sit for the whole read budget."""
+        if isinstance(timeout, (tuple, list)) and len(timeout) == 2:
+            return tuple(timeout)
+        try:
+            total = float(timeout)
+        except (TypeError, ValueError):
+            total = 30.0
+        return (min(8.0, total), total)
+
+    def _is_connect_failure(self, exc):
+        seen = set()
+        current = exc
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if type(current).__name__ in {"ConnectTimeout", "ConnectTimeoutError", "NewConnectionError"}:
+                return True
+            current = getattr(current, "__cause__", None)
+        text = str(exc)
+        return "ConnectTimeout" in text or "Failed to establish a new connection" in text or "Connection timed out" in text
+
+    def _ensembl_fallback_ip(self):
+        """Address that still serves the GRCh38 REST vhost.
+
+        DNS for rest.ensembl.org points at an AWS load balancer this network
+        cannot open. grch37.rest.ensembl.org is the EBI frontend, and that
+        frontend answers the GRCh38 host name when the request is pinned to it.
+        """
+        cached = getattr(self, "_fallback_ip", "")
+        if cached:
+            return cached
+        import socket
+        ip = "193.62.193.83"
+        try:
+            infos = socket.getaddrinfo("grch37.rest.ensembl.org", 443, socket.AF_INET, socket.SOCK_STREAM)
+            if infos:
+                ip = infos[0][4][0]
+        except OSError:
+            pass
+        self._fallback_ip = ip
+        return ip
+
+    def _curl_ensembl(self, url, headers=None, timeout=30, resolve_ip=None):
         import time
+        from urllib.parse import urlsplit
 
         merged_headers = self._ensembl_headers(headers)
         cmd = ["curl", "-s", "-m", str(timeout), "-w", "%{http_code}"]
+        host = urlsplit(url).hostname
+        if resolve_ip and host:
+            cmd.extend(["--resolve", f"{host}:443:{resolve_ip}"])
         for k, v in merged_headers.items():
             cmd.extend(["-H", f"{k}: {v}"])
         cmd.append(url)
@@ -131,10 +177,11 @@ class EnsemblCurlSession:
             # 429/5xx used to fall through as a finished response. analyze() then
             # stored a succeeded run with no transcript, protein change, or ClinVar.
             transient = {429, 500, 502, 503, 504}
+            req_timeout = self._request_timeout(timeout)
             for attempt in range(4):
                 try:
                     req_resp = self._session.get(
-                        url, headers=ens_headers, timeout=timeout, **kwargs
+                        url, headers=ens_headers, timeout=req_timeout, **kwargs
                     )
                     code = getattr(req_resp, "status_code", 500)
                     if code in transient and attempt < 3:
@@ -148,6 +195,16 @@ class EnsemblCurlSession:
                         resp_obj = req_resp
                     break
                 except Exception as e:
+                    if self._is_connect_failure(e):
+                        pinned = self._ensembl_fallback_ip()
+                        print(
+                            f"DEBUG Ensembl connect failed; pinning {pinned}",
+                            flush=True,
+                        )
+                        resp_obj = self._curl_ensembl(
+                            url, headers=headers, timeout=timeout, resolve_ip=pinned,
+                        )
+                        break
                     if attempt < 3:
                         print(f"DEBUG Ensembl requests failed ({e}); retrying", flush=True)
                         time.sleep(0.5 * (2 ** attempt))
@@ -544,6 +601,9 @@ if os.path.exists(hgmd_path):
                     disease,
                     pmids_union,
                     amino=row.get("amino", ""),
+                    acc_num=row.get("acc_num", ""),
+                    refseq=row.get("refseq", ""),
+                    hgvs_all=row.get("hgvsAll", ""),
                 )
                 for key in _hgmd_lookup_keys(index_gene, hgvs_c_cell):
                     GLOBAL_HGMD[key] = banner

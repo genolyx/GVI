@@ -350,7 +350,7 @@ export function JunctionAlign({ payload }: { payload: JunctionAlignPayload }) {
         </p>
         <p className="mt-0.5 text-[9px] leading-4 text-muted-foreground">
           {subtitle ||
-            `${payload.anchor_hgvs || ""}${payload.downstream_exon ? ` · junction exon ${payload.downstream_exon}` : ""} · mRNA/cDNA sense (T, A, C, G); red underline marks the variant span; Ter is the 3-nt stop when in view.`}
+            `${payload.anchor_hgvs || ""}${payload.junction_exon || payload.downstream_exon ? ` · junction exon ${payload.junction_exon || payload.downstream_exon}` : ""} · mRNA/cDNA sense (T, A, C, G); red underline marks the variant span; Ter is the 3-nt stop when in view.`}
         </p>
       </div>
 

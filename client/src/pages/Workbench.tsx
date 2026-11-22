@@ -1,4 +1,3 @@
-import { AIChatBox, type Message } from "@/components/AIChatBox";
 import { ClinicalStatus } from "@/components/ClinicalStatus";
 import { EffectLabel } from "@/components/EffectLabel";
 import { CurationPanel } from "@/components/CurationPanel";
@@ -34,7 +33,6 @@ import { clinvarRecordUrl } from "@/lib/clinvarLabel";
 import { type SavedReviewCriterion } from "@shared/curation/savedCriteria";
 import {
   ArrowLeft,
-  Bot,
   CheckCircle2,
   ChevronRight,
   Filter,
@@ -43,7 +41,6 @@ import {
   Save,
   Search,
   ShieldAlert,
-  Sparkles,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -103,9 +100,6 @@ function GermlineWorkbenchPage() {
   const [tierFilter, setTierFilter] = useState<TriageTier | "all">("all");
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const classifierPane = useRef<HTMLElement>(null);
-  const [modelId, setModelId] = useState("gpt-5-mini");
-  const [conversationId, setConversationId] = useState<number | undefined>();
-  const [localMessages, setLocalMessages] = useState<Message[]>([]);
   const [classification, setClassification] = useState<string>("");
   const [institutionalLabel, setInstitutionalLabel] = useState("");
   const institutionalFollowsClassification = useRef(false);
@@ -182,30 +176,6 @@ function GermlineWorkbenchPage() {
       }),
     [ledgerEvidence]
   );
-  const models = trpc.copilot.models.useQuery(undefined, {
-    staleTime: 60_000,
-    enabled: canReadVariants,
-  });
-  const messageQuery = trpc.copilot.messages.useQuery(
-    {
-      organizationId: activeOrganizationId || 0,
-      conversationId: conversationId || 0,
-    },
-    {
-      enabled: Boolean(
-        activeOrganizationId && conversationId && canReadVariants
-      ),
-    }
-  );
-  useEffect(() => {
-    if (messageQuery.data)
-      setLocalMessages(
-        messageQuery.data.messages.map(message => ({
-          role: message.role,
-          content: message.content,
-        }))
-      );
-  }, [messageQuery.data]);
   useEffect(() => {
     const current = detail.data?.interpretations[0];
     setClassification(current?.germlineClassification || "");
@@ -213,9 +183,7 @@ function GermlineWorkbenchPage() {
     setOncogenicity(current?.oncogenicity || "");
     setRationale(current?.rationale || "");
     setDiseaseContext(current?.diseaseContext || "");
-    setConversationId(detail.data?.conversations[0]?.id);
-    setLocalMessages([]);
-  }, [selectedId, detail.data?.interpretations, detail.data?.conversations]);
+  }, [selectedId, detail.data?.interpretations]);
   useEffect(() => {
     institutionalFollowsClassification.current = false;
   }, [selectedId]);
@@ -267,20 +235,6 @@ function GermlineWorkbenchPage() {
     },
     onError: error => toast.error(error.message),
   });
-  const ask = trpc.copilot.ask.useMutation({
-    onSuccess: result => {
-      setConversationId(result.conversationId);
-      setLocalMessages(current => [
-        ...current,
-        { role: "assistant", content: result.content },
-      ]);
-      toast.success(`Verified ${result.citationIds.length} citation(s).`);
-    },
-    onError: error => {
-      toast.error(error.message);
-      setLocalMessages(current => current.slice(0, -1));
-    },
-  });
   const currentInterpretation = detail.data?.interpretations[0];
   const handleSave = (submitForReview: boolean) => {
     if (!selectedId || !caseQuery.data) return;
@@ -302,20 +256,6 @@ function GermlineWorkbenchPage() {
       diseaseContext: diseaseContext || undefined,
       rationale,
       submitForReview,
-    });
-  };
-  const sendMessage = (question: string) => {
-    if (!selectedId) return;
-    setLocalMessages(current => [
-      ...current,
-      { role: "user", content: question },
-    ]);
-    ask.mutate({
-      organizationId: activeOrganizationId!,
-      variantId: selectedId,
-      conversationId,
-      modelId: conversationId ? undefined : modelId,
-      question,
     });
   };
   const failedMutation = saveInterpretation.error
@@ -341,20 +281,7 @@ function GermlineWorkbenchPage() {
               retry: () =>
                 approve.variables && approve.mutate(approve.variables),
             }
-          : ask.error
-            ? {
-                title: "Failed to generate Copilot response",
-                message: ask.error.message,
-                retry: () => {
-                  if (!ask.variables) return;
-                  setLocalMessages(current => [
-                    ...current,
-                    { role: "user", content: ask.variables!.question },
-                  ]);
-                  ask.mutate(ask.variables);
-                },
-              }
-            : null;
+          : null;
 
   if (!canReadVariants)
     return (
@@ -789,9 +716,7 @@ function GermlineWorkbenchPage() {
                 </div>
               </div>
               <Tabs value={detailTab} onValueChange={setDetailTab} className="px-4 pb-4 pt-3">
-                <TabsList
-                  className={`grid w-full ${canEditInterpretation ? "grid-cols-3" : "grid-cols-2"}`}
-                >
+                <TabsList className="grid w-full grid-cols-2">
                   <TabsTrigger value="curation">
                     <Microscope className="mr-2 size-3.5" />
                     Curation
@@ -800,12 +725,6 @@ function GermlineWorkbenchPage() {
                     <FlaskConical className="mr-2 size-3.5" />
                     Classification
                   </TabsTrigger>
-                  {canEditInterpretation ? (
-                    <TabsTrigger value="copilot">
-                      <Sparkles className="mr-2 size-3.5" />
-                      AI Copilot
-                    </TabsTrigger>
-                  ) : null}
                 </TabsList>
                 <TabsContent value="curation" className="mt-4">
                   <CurationPanel
@@ -1117,68 +1036,6 @@ function GermlineWorkbenchPage() {
                         ) : null}
                       </div>
                     </ScrollArea>
-                  </TabsContent>
-                ) : null}
-                {canEditInterpretation ? (
-                  <TabsContent value="copilot" className="mt-4">
-                    <div className="mb-3 flex items-center justify-between gap-3">
-                      <div>
-                        <p className="text-sm font-semibold">
-                          Evidence Copilot
-                        </p>
-                        <p className="text-[10px] text-muted-foreground">
-                          Ledger-only · cited draft · no sign-out
-                        </p>
-                      </div>
-                      <select
-                        aria-label="Copilot model"
-                        value={modelId}
-                        onChange={event => setModelId(event.target.value)}
-                        disabled={Boolean(conversationId) || models.isError}
-                        className="h-8 max-w-44 rounded-md border border-input bg-background px-2 text-[10px]"
-                      >
-                        {models.data?.map(model => (
-                          <option key={model.id} value={model.id}>
-                            {model.id}
-                          </option>
-                        )) || <option value="gpt-5-mini">gpt-5-mini</option>}
-                      </select>
-                    </div>
-                    {models.isError ? (
-                      <StatePanel
-                        compact
-                        type="error"
-                        title="Failed to load AI model catalog"
-                        description={models.error.message}
-                        onRetry={() => {
-                          void models.refetch();
-                        }}
-                      />
-                    ) : messageQuery.isError ? (
-                      <StatePanel
-                        compact
-                        type="error"
-                        title="Failed to load Copilot conversation history"
-                        description={messageQuery.error.message}
-                        onRetry={() => {
-                          void messageQuery.refetch();
-                        }}
-                      />
-                    ) : (
-                      <AIChatBox
-                        messages={localMessages}
-                        onSendMessage={sendMessage}
-                        isLoading={ask.isPending || messageQuery.isLoading}
-                        height={500}
-                        placeholder="Ask a question about the current variant and stored evidence…"
-                        emptyStateMessage="Generates citable drafts using only the reviewed Evidence Ledger."
-                        suggestedPrompts={[
-                          "Summarize and separate the pathogenic and benign evidence for this variant.",
-                          "What evidence gaps remain for further review?",
-                          "Draft an interpretation for the report with evidence IDs.",
-                        ]}
-                      />
-                    )}
                   </TabsContent>
                 ) : null}
               </Tabs>

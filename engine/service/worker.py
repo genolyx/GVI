@@ -168,6 +168,14 @@ def _process(client: EngineApiClient, settings: WorkerSettings, run: ClaimedRun)
 def analyze_run(run: ClaimedRun, settings: WorkerSettings) -> tuple[dict[str, Any], int]:
     from .engine_bridge import analyze
 
+    genomic = None
+    if run.genomic_chrom and run.genomic_pos and run.genomic_ref and run.genomic_alt:
+        genomic = {
+            "chrom": run.genomic_chrom,
+            "pos": run.genomic_pos,
+            "ref": run.genomic_ref,
+            "alt": run.genomic_alt,
+        }
     return analyze(
         gene=run.gene,
         hgvs_c=run.hgvs_c,
@@ -176,6 +184,7 @@ def analyze_run(run: ClaimedRun, settings: WorkerSettings) -> tuple[dict[str, An
         clinical_notes=run.clinical_notes,
         engine_version=settings.engine_version,
         run_literature=settings.run_literature and run.run_literature,
+        genomic=genomic,
     )
 
 

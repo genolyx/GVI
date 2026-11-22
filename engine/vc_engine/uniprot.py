@@ -10,7 +10,10 @@ import re
 
 from vc_engine.hgvs import _parse_missense_substitution_hgvs_p
 
-_UNIPROT_CRITICAL_DOMAIN_TYPES = ('Domain', 'Motif', 'Zinc finger')
+_UNIPROT_CRITICAL_DOMAIN_TYPES = (
+    'Domain', 'Motif', 'Zinc finger', 'DNA binding', 'Repeat',
+    'Active site', 'Binding site',
+)
 _SWISS_PROT_PREFIXES = frozenset('OPQ')
 
 
@@ -106,12 +109,70 @@ def _uniprot_gene_search_url(effective_gene):
     )
 
 
+_UNIPROT_SECONDARY_TYPES = ('Helix', 'Beta strand', 'Strand', 'Turn')
+
+
+def _uniprot_feature_span(feat):
+    loc = (feat or {}).get('location') or {}
+    try:
+        start = int((loc.get('start') or {}).get('value') or 0)
+        end = int((loc.get('end') or {}).get('value') or 0)
+    except (TypeError, ValueError):
+        return 0, 0
+    return start, end
+
+
+def _uniprot_alternative_sequence_overlaps(entry, residue):
+    """True when an isoform replacement covers this canonical residue."""
+    try:
+        pos = int(residue or 0)
+    except (TypeError, ValueError):
+        return False
+    if pos <= 0:
+        return False
+    for feat in (entry or {}).get('features') or []:
+        if feat.get('type') != 'Alternative sequence':
+            continue
+        start, end = _uniprot_feature_span(feat)
+        if start and end and start <= pos <= end:
+            return True
+    return False
+
+
+def _uniprot_matched_refseq_nucleotide(entry, transcript):
+    """Versioned NM_/NR_ on this entry whose id starts with the curated transcript."""
+    base = str(transcript or '').split('.')[0].strip().upper()
+    if not base:
+        return ''
+    for ref in (entry or {}).get('uniProtKBCrossReferences') or []:
+        if ref.get('database') != 'RefSeq':
+            continue
+        for prop in ref.get('properties') or []:
+            if prop.get('key') != 'NucleotideSequenceId':
+                continue
+            value = str(prop.get('value') or '').strip()
+            if value.upper().startswith(base):
+                return value
+    return ''
+
+
+def _uniprot_coordinate_note(entry, transcript, accession, residue):
+    """Curated transcript is this canonical entry and no isoform rewrite covers the residue."""
+    matched = _uniprot_matched_refseq_nucleotide(entry, transcript)
+    acc = str(accession or '').strip()
+    if not matched or not acc:
+        return ''
+    if _uniprot_alternative_sequence_overlaps(entry, residue):
+        return ''
+    return f"matched {matched} → canonical {acc}"
+
+
 def _uniprot_feature_included(feat):
     ftype = feat.get('type')
     if ftype in _UNIPROT_CRITICAL_DOMAIN_TYPES:
         return True
     if ftype == 'Region':
-        return (feat.get('description') or '').strip().lower() == 'disordered'
+        return True
     return False
 
 
@@ -209,8 +270,18 @@ def _resolve_protein_aa_for_uniprot(parsed_data):
     return 0
 
 
-def _format_uniprot_feature_label(desc, start_val, end_val):
-    label = (desc or 'Feature').strip()
+def _format_uniprot_feature_label(desc, start_val, end_val, ftype=''):
+    kind = (ftype or '').strip()
+    label = (desc or kind or 'Feature').strip()
+    if kind and kind.lower() != 'region' and not label.lower().startswith(kind.lower()):
+        label = f"{kind}: {label}"
+    elif (
+        kind.lower() == 'region'
+        and label
+        and label.lower() != 'disordered region'
+        and not label.lower().startswith('region')
+    ):
+        label = f"Region: {label}"
     try:
         s = int(start_val)
         e = int(end_val)
@@ -282,7 +353,7 @@ def _apply_uniprot_skipped_exon_domains(http_session, parsed_data, effective_gen
                 continue
             desc = feat.get('description', feat.get('type'))
             display = _uniprot_feature_display_name(desc, feat.get('type'))
-            label = _format_uniprot_feature_label(display, start_val, end_val)
+            label = _format_uniprot_feature_label(display, start_val, end_val, feat.get('type'))
             if label in seen_labels:
                 continue
             seen_labels.add(label)
@@ -424,7 +495,7 @@ def _apply_uniprot_domain_lookup(http_session, parsed_data, effective_gene):
                 rel = 'point'
             desc = feat.get('description', feat.get('type'))
             display = _uniprot_feature_display_name(desc, feat.get('type'))
-            label = _format_uniprot_feature_label(display, start_val, end_val)
+            label = _format_uniprot_feature_label(display, start_val, end_val, feat.get('type'))
             if label in seen_labels:
                 continue
             seen_labels.add(label)
@@ -438,6 +509,35 @@ def _apply_uniprot_domain_lookup(http_session, parsed_data, effective_gene):
                 domain_links[desc] = (
                     f"https://www.uniprot.org/uniprotkb/{primary_accession}/entry#family_and_domains"
                 )
+
+        structures = []
+        seen_ss = set()
+        for feat in entry.get('features', []):
+            if feat.get('type') not in _UNIPROT_SECONDARY_TYPES:
+                continue
+            start_val, end_val = _uniprot_feature_span(feat)
+            if not start_val or not end_val or not (start_val <= current_pos <= end_val):
+                continue
+            label = _format_uniprot_feature_label(
+                feat.get('description') or feat.get('type'),
+                start_val,
+                end_val,
+                feat.get('type'),
+            )
+            if label in seen_ss:
+                continue
+            seen_ss.add(label)
+            structures.append(label)
+        parsed_data['uniprot_residue'] = current_pos
+        parsed_data['uniprot_secondary_structure'] = structures
+        note = _uniprot_coordinate_note(
+            entry,
+            parsed_data.get('transcript') or parsed_data.get('target_transcript_raw') or '',
+            primary_accession,
+            current_pos,
+        )
+        if note:
+            parsed_data['uniprot_coordinate_note'] = note
 
         parsed_data['critical_domain_at_ptc'] = at_ptc
         parsed_data['critical_domain_lost_downstream'] = lost_ds
