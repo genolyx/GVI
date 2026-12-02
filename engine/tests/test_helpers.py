@@ -1468,6 +1468,205 @@ def test_cfi_exonic_indel_frameshift_owns_trunc_and_nmd():
     assert "exonic_indel_frameshift_primary" not in intronic
 
 
+def test_palb2_nonsense_owns_primary_over_cryptic_splice():
+    """PALB2 c.3256C>T p.Arg1086Ter: coding PTC is Product 1, cryptic del is Product 2."""
+    from vc_engine.splice import (
+        _apply_exon_internal_cryptic_splice_report,
+        _apply_exon_skip_truncation_as_primary,
+    )
+    from vc_engine.truncation import coding_allele_owns_primary, sync_truncation_fraction_from_ptc
+
+    pd = {
+        "consequence": "nonsense",
+        "c_dot": "c.3256C>T",
+        "hgvs_p": "p.Arg1086Ter",
+        "protein_length": 1186,
+        "novel_stop_aa": 1086,
+        "nmd_escape": False,
+        "nmd_decision_basis": "PTC in coding exon 10 of 13 — predicted to trigger NMD.",
+        "nmd_escape_truncation_fraction": 1.0 - (1086 / 1186),
+        "spliceai_narrative": "If used: cryptic acceptor shortens the exon by 36 nt (in-frame).",
+        "cryptic_gain_outcome": {
+            "deleted_nt": 36,
+            "in_frame": True,
+            "aa_lost": 12,
+            "truncation_fraction": 12 / 1186,
+            "new_stop_aa": None,
+            "hgvs_p": "p.Xaa1086_Xaa1097del",
+            "nmd_likely": False,
+            "cryptic_type": "Acceptor Gain",
+            "gain_score": 0.42,
+            "narrative": "If used: cryptic acceptor shortens the exon.",
+        },
+    }
+    assert coding_allele_owns_primary(pd) is True
+    _apply_exon_internal_cryptic_splice_report(pd)
+    assert pd["coding_allele_owns_primary"] is True
+    assert pd["exon_internal_cryptic_secondary"] is True
+    assert pd["splice_site_overlap_secondary"] is True
+    assert pd["novel_stop_aa"] == 1086
+    assert pd["hgvs_p"] == "p.Arg1086Ter"
+    assert abs(pd["nmd_escape_truncation_fraction"] - (1.0 - 1086 / 1186)) < 1e-9
+    assert "Product 2 (alternate splice)" in pd["splice_frame_math"]
+    assert "Product 1" not in pd["splice_frame_math"]
+    assert pd["spliceai_narrative"].startswith("Alternate splice product (coding allele is primary).")
+    assert not pd.get("cryptic_natural_stop_preserved")
+    assert "coding exon 10" in pd["nmd_decision_basis"]
+    assert pd["nmd_escape"] is False
+
+    pd["spliceai_exon_skip_spliceai_primary"] = True
+    pd["splice_is_in_frame"] = False
+    pd["exon_skip_model_truncation_fraction"] = 0.03
+    pd["exon_skip_oof_ptc_aa"] = 200
+    pd["exon_skip_model_protein_start"] = 12
+    pd["exon_skip_model_downstream_aas"] = 40
+    pd["novel_stop_aa"] = 200
+    pd["nmd_escape_truncation_fraction"] = 0.03
+    _apply_exon_skip_truncation_as_primary(pd)
+    assert pd["novel_stop_aa"] == 1086
+    frac = sync_truncation_fraction_from_ptc(pd)
+    assert abs(frac - (1.0 - 1086 / 1186)) < 1e-9
+
+
+def test_coding_inframe_and_stop_lost_own_primary_over_cryptic():
+    from vc_engine.splice import _apply_exon_internal_cryptic_splice_report, _apply_exon_skip_truncation_as_primary
+    from vc_engine.truncation import coding_allele_owns_primary, sync_truncation_fraction_from_ptc
+
+    inframe = {
+        "consequence": "inframe_deletion",
+        "c_dot": "c.100_102del",
+        "hgvs_p": "p.Lys34del",
+        "protein_length": 500,
+        "inframe_coding_outcome": {
+            "kind": "single_del",
+            "has_ptc": False,
+            "verdict_short": "No PTC; NMD does not apply. Reading frame preserved → native stop codon retained, transcript stable.",
+        },
+        "novel_stop_aa": 80,
+        "nmd_escape_truncation_fraction": 0.84,
+        "is_splice_frameshift": True,
+        "cryptic_natural_stop_preserved": True,
+        "nmd_decision_basis": "Exon-internal cryptic splice product places the PTC more than 50 nt upstream.",
+        "spliceai_narrative": "If used: cryptic donor.",
+        "cryptic_gain_outcome": {
+            "deleted_nt": 9,
+            "in_frame": False,
+            "new_stop_aa": 80,
+            "truncation_fraction": 0.84,
+            "nmd_likely": True,
+            "hgvs_p": "p.Lys34fsTer47",
+            "cryptic_type": "Donor Gain",
+            "gain_score": 0.55,
+        },
+    }
+    _apply_exon_internal_cryptic_splice_report(inframe)
+    assert inframe["coding_allele_owns_primary"] is True
+    assert inframe["exon_internal_cryptic_secondary"] is True
+    assert inframe.get("novel_stop_aa") != 80
+    assert inframe["nmd_escape_truncation_fraction"] == 0.0
+    assert inframe["is_splice_frameshift"] is False
+    assert not inframe.get("cryptic_natural_stop_preserved")
+    assert inframe["nmd_decision_basis"].startswith("No PTC; NMD does not apply")
+    assert "Product 2 (alternate splice)" in inframe["splice_frame_math"]
+    assert sync_truncation_fraction_from_ptc(inframe) == 0.0
+
+    lost = {
+        "consequence": "stop_lost",
+        "c_dot": "c.3556T>C",
+        "hgvs_p": "p.Ter1186ArgextTer5",
+        "protein_length": 1185,
+        "novel_stop_aa": 400,
+        "nmd_escape_truncation_fraction": 0.66,
+        "spliceai_narrative": "If used: cryptic acceptor.",
+        "cryptic_gain_outcome": {
+            "deleted_nt": 3,
+            "new_stop_aa": 400,
+            "truncation_fraction": 0.66,
+            "in_frame": True,
+            "cryptic_type": "Acceptor Gain",
+            "gain_score": 0.3,
+        },
+    }
+    _apply_exon_internal_cryptic_splice_report(lost)
+    assert lost["novel_stop_aa"] == 1191
+    assert lost["nmd_escape_truncation_fraction"] < 0
+    assert lost["stop_lost_extension"] is True
+    assert "Product 2 (alternate splice)" in lost["splice_frame_math"]
+
+    start = {
+        "consequence": "start_lost",
+        "c_dot": "c.2T>C",
+        "hgvs_p": "p.Met1?",
+        "protein_length": 500,
+        "next_methionine_position": 20,
+        "novel_stop_aa": 400,
+        "nmd_escape_truncation_fraction": 0.20,
+        "cryptic_gain_outcome": {
+            "deleted_nt": 6,
+            "new_stop_aa": 400,
+            "truncation_fraction": 0.20,
+            "in_frame": False,
+            "nmd_likely": True,
+            "cryptic_type": "Donor Gain",
+            "gain_score": 0.4,
+        },
+        "spliceai_narrative": "If used: cryptic donor.",
+    }
+    assert coding_allele_owns_primary(start) is True
+    frac = sync_truncation_fraction_from_ptc(start)
+    assert start.get("novel_stop_aa") != 400
+    assert abs(frac - (20 / 500)) < 1e-9
+
+    mediated = {
+        "consequence": "start_lost",
+        "c_dot": "c.3G>A",
+        "start_lost_via_first_coding_exon_skip": True,
+        "protein_length": 100,
+        "novel_stop_aa": 10,
+        "splice_is_in_frame": False,
+        "spliceai_exon_skip_spliceai_primary": True,
+        "exon_skip_model_truncation_fraction": 0.55,
+        "exon_skip_oof_ptc_aa": 77,
+        "exon_skip_model_protein_start": 5,
+        "exon_skip_model_downstream_aas": 72,
+    }
+    assert coding_allele_owns_primary(mediated) is False
+    _apply_exon_skip_truncation_as_primary(mediated)
+    assert mediated["novel_stop_aa"] == 77
+    assert mediated.get("coding_allele_owns_primary") is not True
+
+    junction = {"consequence": "nonsense", "c_dot": "c.3256-1G>A", "hgvs_p": "p.Arg1086Ter"}
+    assert coding_allele_owns_primary(junction) is False
+    missense = {"consequence": "missense", "c_dot": "c.3256C>T", "hgvs_p": "p.Arg1086Cys"}
+    assert coding_allele_owns_primary(missense) is False
+
+
+def test_missense_cryptic_stays_product_1():
+    from vc_engine.splice import _apply_exon_internal_cryptic_splice_report
+
+    pd = {
+        "consequence": "missense",
+        "c_dot": "c.100A>G",
+        "hgvs_p": "p.Lys34Glu",
+        "protein_length": 200,
+        "spliceai_narrative": "If used: cryptic acceptor.",
+        "cryptic_gain_outcome": {
+            "deleted_nt": 12,
+            "in_frame": True,
+            "truncation_fraction": 0.02,
+            "cryptic_type": "Acceptor Gain",
+            "gain_score": 0.8,
+            "nmd_likely": False,
+            "hgvs_p": "p.Lys34_Leu37del",
+        },
+    }
+    _apply_exon_internal_cryptic_splice_report(pd)
+    assert "Product 1 (primary)" in pd["splice_frame_math"]
+    assert abs(pd["nmd_escape_truncation_fraction"] - 0.02) < 1e-9
+    assert not pd.get("coding_allele_owns_primary")
+    assert not str(pd["spliceai_narrative"]).startswith("Alternate splice product")
+
+
 def test_bare_frameshift_hgvs_completed_from_cds_and_nmd_names_ptc():
     """p.Lys3fs has no Ter count. The mutated CDS supplies p.Lys3ThrfsTer7 and the NMD line names it."""
     from vc_engine.splice import complete_coding_frameshift_hgvs

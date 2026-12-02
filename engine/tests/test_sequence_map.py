@@ -472,7 +472,7 @@ def test_tnrc6b_sequence_map_shows_the_donor_edge_and_the_spanning_codon():
     assert spanning["aa1"] == "S" and spanning["changed"] is True
     assert spanning["aa_pos"] == 1420
     assert "Gly1420" in viz["note"]
-    assert "exon→intron" in viz["subtitle"]
+    assert "DNA junction · exon | GT | intron" in viz["subtitle"]
 
 
 def test_tnrc6b_junction_map_shows_both_losses_as_one_skip():

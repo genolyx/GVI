@@ -453,6 +453,15 @@ def _restore_early_frameshift_dual_readout(parsed_data: MutableMapping[str, Any]
 
 def sync_truncation_fraction_from_ptc(parsed_data: MutableMapping[str, Any]) -> float:
     """Recompute truncation fraction for nonsense/frameshift (C-term) or start-loss (N-term)."""
+    # Coding LOF owns the trunc % even if a cryptic or exon-skip model wrote later.
+    owns_coding = coding_allele_owns_primary(parsed_data)
+    if owns_coding:
+        parsed_data["coding_allele_owns_primary"] = True
+        if restore_coding_allele_primary_fields(parsed_data):
+            try:
+                return float(parsed_data.get("nmd_escape_truncation_fraction") or 0)
+            except (TypeError, ValueError):
+                return 0.0
     # Exonic coding indel frameshift owns the trunc % even if splice PTC fields
     # or a next-Met SOP line were written later.
     if parsed_data.get("exonic_indel_frameshift_primary"):
@@ -461,14 +470,14 @@ def sync_truncation_fraction_from_ptc(parsed_data: MutableMapping[str, Any]) -> 
                 return float(parsed_data.get("nmd_escape_truncation_fraction") or 0)
             except (TypeError, ValueError):
                 return 0.0
-    if parsed_data.get("cryptic_natural_stop_preserved"):
+    if not owns_coding and parsed_data.get("cryptic_natural_stop_preserved"):
         try:
             return float(parsed_data.get("nmd_escape_truncation_fraction") or 0)
         except (TypeError, ValueError):
             return 0.0
     # Exon-internal out-of-frame cryptic splice: keep the translated product percent.
     # A later skipped-exon pass must not replace it with whole-exon onset math.
-    if parsed_data.get("splice_viz_exon_internal_cryptic"):
+    if not owns_coding and parsed_data.get("splice_viz_exon_internal_cryptic"):
         cg = parsed_data.get("cryptic_gain_outcome") or {}
         if isinstance(cg, dict) and not cg.get("whole_exon_skip") and cg.get("in_frame") is False:
             try:
@@ -497,8 +506,10 @@ def sync_truncation_fraction_from_ptc(parsed_data: MutableMapping[str, Any]) -> 
         except (TypeError, ValueError):
             return 0.0
     # In-frame whole-exon skip without a PTC uses splice_fraction_lost (residues removed), not C-term loss.
+    # A coding allele that owns Product 1 keeps its own trunc math (next-Met, extension, or PTC).
     if (
-        parsed_data.get("splice_is_in_frame")
+        not owns_coding
+        and parsed_data.get("splice_is_in_frame")
         and not parsed_data.get("is_splice_frameshift")
         and not resolved_ptc_stop_aa(parsed_data)
     ):
@@ -629,6 +640,274 @@ def relock_exonic_indel_frameshift_fields(parsed_data: MutableMapping[str, Any])
         parsed_data, spec["onset"], spec["stop"], plen, force=True,
     )
     return True
+
+
+_JUNCTION_HGVS_RE = re.compile(r"c\.-?\d+[+-]\d")
+_SPLICE_PRODUCT_BASIS_RE = re.compile(
+    r"exon-internal|cryptic splice|whole-exon|exon skip|alternate splice",
+    re.I,
+)
+
+
+def _is_splice_junction_hgvs(c_dot: str) -> bool:
+    """True for canonical junction HGVS (c.N+k / c.N-k), not a coding c.N SNV."""
+    return bool(_JUNCTION_HGVS_RE.search(re.sub(r"\s+", "", str(c_dot or ""))))
+
+
+def coding_allele_owns_primary(parsed_data: Mapping[str, Any] | None) -> bool:
+    """Direct coding LOF owns Product 1. Junction splice and splice-mediated start loss do not.
+
+    Missense and synonymous stay on the SpliceAI track. A weak cryptic or exon-skip
+    model must not take truncation, NMD, or the primary mechanism from a coding allele.
+    """
+    if not parsed_data:
+        return False
+    if parsed_data.get("start_lost_via_first_coding_exon_skip") or parsed_data.get("initiator_exon_skip"):
+        return False
+    if _is_splice_junction_hgvs(parsed_data.get("c_dot") or ""):
+        return False
+    if parsed_data.get("exonic_indel_frameshift_primary"):
+        return True
+    csq = str(parsed_data.get("consequence") or "").lower()
+    inframe = parsed_data.get("inframe_coding_outcome")
+    has_inframe = isinstance(inframe, dict) and bool(inframe.get("kind"))
+    return (
+        "nonsense" in csq
+        or "stop_gain" in csq
+        or "frameshift" in csq
+        or "inframe" in csq
+        or "stop_lost" in csq
+        or "start_lost" in csq
+        or has_inframe
+    )
+
+
+def _splice_product_competes(parsed_data: Mapping[str, Any]) -> bool:
+    """A SpliceAI cryptic, loss/gain, or exon-skip product is present on this allele."""
+    cg = parsed_data.get("cryptic_gain_outcome")
+    if isinstance(cg, dict) and (
+        cg.get("deleted_nt")
+        or cg.get("narrative")
+        or cg.get("hgvs_p")
+        or cg.get("truncation_fraction") is not None
+        or cg.get("new_stop_aa") is not None
+    ):
+        return True
+    if parsed_data.get("splice_viz_exon_internal_cryptic"):
+        return True
+    if parsed_data.get("cryptic_natural_stop_preserved"):
+        return True
+    if parsed_data.get("spliceai_exon_skip_spliceai_primary"):
+        return True
+    if parsed_data.get("is_splice_frameshift"):
+        return True
+    try:
+        skip_frac = parsed_data.get("exon_skip_model_truncation_fraction")
+        if skip_frac is not None and float(skip_frac) != 0.0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    math = str(parsed_data.get("splice_frame_math") or "")
+    low = math.lower()
+    return (
+        "Product 1" in math
+        or "Product 2" in math
+        or "exon skip" in low
+        or "cryptic" in low
+    )
+
+
+def _mark_coding_splice_secondary(parsed_data: MutableMapping[str, Any]) -> None:
+    cg = parsed_data.get("cryptic_gain_outcome")
+    exon_internal = bool(parsed_data.get("splice_viz_exon_internal_cryptic")) or isinstance(cg, dict)
+    if exon_internal or parsed_data.get("cryptic_natural_stop_preserved"):
+        if exon_internal:
+            parsed_data["exon_internal_cryptic_secondary"] = True
+        parsed_data["splice_site_overlap_secondary"] = True
+    elif (
+        parsed_data.get("splice_frame_math")
+        or parsed_data.get("spliceai_exon_skip_spliceai_primary")
+        or parsed_data.get("is_splice_frameshift")
+    ):
+        parsed_data["splice_site_overlap_secondary"] = True
+    # An in-frame cryptic deletion must not present as "no PTC" on the coding allele.
+    parsed_data.pop("cryptic_natural_stop_preserved", None)
+
+
+def _drop_splice_product_nmd_basis(parsed_data: MutableMapping[str, Any]) -> None:
+    basis = str(parsed_data.get("nmd_decision_basis") or "")
+    if basis and _SPLICE_PRODUCT_BASIS_RE.search(basis):
+        parsed_data.pop("nmd_decision_basis", None)
+        parsed_data.pop("nmd_escape", None)
+
+
+def _cryptic_stop_aa(parsed_data: Mapping[str, Any]) -> int:
+    cg = parsed_data.get("cryptic_gain_outcome")
+    if not isinstance(cg, dict):
+        return 0
+    try:
+        return int(cg.get("new_stop_aa") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _coding_inframe_ter_aa(parsed_data: Mapping[str, Any]) -> int:
+    """Stop position when an in-frame indel inserts Ter. 0 for a plain in-frame change."""
+    info = parsed_data.get("inframe_coding_outcome")
+    if isinstance(info, dict) and info.get("has_ptc"):
+        try:
+            pos = int(info.get("start_pos") or 0)
+        except (TypeError, ValueError):
+            pos = 0
+        if pos > 0:
+            return pos
+    hp = str(parsed_data.get("hgvs_p") or "")
+    if "fs" in hp.lower():
+        return 0
+    if not re.search(r"Ter|\*", hp, re.I):
+        return 0
+    if not re.search(r"delins|ins", hp, re.I):
+        return 0
+    numbered = re.search(r"(?:Ter|\*)(\d+)", hp, re.I)
+    if numbered:
+        try:
+            return int(numbered.group(1))
+        except (TypeError, ValueError):
+            return 0
+    first = re.search(r"(\d+)", hp)
+    if not first:
+        return 0
+    try:
+        return int(first.group(1))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _protein_length_int(parsed_data: Mapping[str, Any]) -> int:
+    try:
+        return int(parsed_data.get("protein_length") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def restore_coding_allele_primary_fields(parsed_data: MutableMapping[str, Any]) -> bool:
+    """Put trunc / NMD / novel stop back on the coding allele after a splice model.
+
+    Returns True when the coding class fully owns the truncation fraction.
+    Start-loss returns False so the next-Met branch can write the N-terminal percent.
+    """
+    if not coding_allele_owns_primary(parsed_data):
+        return False
+    parsed_data["coding_allele_owns_primary"] = True
+    if not _splice_product_competes(parsed_data):
+        return False
+    _mark_coding_splice_secondary(parsed_data)
+    csq = str(parsed_data.get("consequence") or "").lower()
+    plen = _protein_length_int(parsed_data)
+
+    if "frameshift" in csq or parsed_data.get("exonic_indel_frameshift_primary"):
+        if parsed_data.get("exonic_indel_frameshift_primary") and relock_exonic_indel_frameshift_fields(parsed_data):
+            _drop_splice_product_nmd_basis(parsed_data)
+            return True
+        spec = parse_frameshift_hgvs(parsed_data.get("hgvs_p") or "")
+        if spec:
+            formalize_frameshift_ptc(
+                parsed_data, spec["onset"], spec["stop"], plen, force=True,
+            )
+            _drop_splice_product_nmd_basis(parsed_data)
+            return True
+
+    if "nonsense" in csq or "stop_gain" in csq:
+        stop = parse_nonsense_stop_aa_from_hgvs(parsed_data.get("hgvs_p") or "")
+        if stop > 0 and plen > 0:
+            if parsed_data.get("met_reinitiation"):
+                parsed_data["novel_stop_aa"] = stop
+                parsed_data["protein_start"] = stop
+                frac = c_terminal_loss_fraction(stop, plen)
+                if frac > 0:
+                    parsed_data["nmd_escape_truncation_fraction"] = frac
+            else:
+                formalize_nonsense_ptc(parsed_data, stop, plen)
+        _drop_splice_product_nmd_basis(parsed_data)
+        return True
+
+    if "inframe" in csq or (
+        isinstance(parsed_data.get("inframe_coding_outcome"), dict)
+        and parsed_data["inframe_coding_outcome"].get("kind")
+    ):
+        ter = _coding_inframe_ter_aa(parsed_data)
+        if ter > 0 and plen > 0:
+            formalize_nonsense_ptc(parsed_data, ter, plen)
+            _drop_splice_product_nmd_basis(parsed_data)
+            return True
+        cryptic_stop = _cryptic_stop_aa(parsed_data)
+        try:
+            current_stop = int(parsed_data.get("novel_stop_aa") or 0)
+        except (TypeError, ValueError):
+            current_stop = 0
+        if cryptic_stop and current_stop == cryptic_stop:
+            parsed_data.pop("novel_stop_aa", None)
+        elif parsed_data.get("is_splice_frameshift"):
+            parsed_data.pop("novel_stop_aa", None)
+        parsed_data["is_splice_frameshift"] = False
+        parsed_data["nmd_escape_truncation_fraction"] = 0.0
+        info = parsed_data.get("inframe_coding_outcome") if isinstance(parsed_data.get("inframe_coding_outcome"), dict) else {}
+        verdict = str(info.get("verdict_short") or "").strip() or (
+            "No PTC; NMD does not apply. Reading frame preserved → native stop codon retained, transcript stable."
+        )
+        basis = str(parsed_data.get("nmd_decision_basis") or "")
+        if not basis or _SPLICE_PRODUCT_BASIS_RE.search(basis):
+            parsed_data["nmd_decision_basis"] = verdict
+        parsed_data["nmd_escape"] = True
+        return True
+
+    if "stop_lost" in csq:
+        cryptic_stop = _cryptic_stop_aa(parsed_data)
+        try:
+            current_stop = int(parsed_data.get("novel_stop_aa") or 0)
+        except (TypeError, ValueError):
+            current_stop = 0
+        if cryptic_stop and current_stop == cryptic_stop:
+            parsed_data.pop("novel_stop_aa", None)
+            parsed_data.pop("protein_start", None)
+            parsed_data.pop("downstream_aas", None)
+        cg = parsed_data.get("cryptic_gain_outcome") if isinstance(parsed_data.get("cryptic_gain_outcome"), dict) else {}
+        try:
+            cryptic_frac = float(cg.get("truncation_fraction"))
+        except (TypeError, ValueError):
+            cryptic_frac = None
+        try:
+            current_frac = float(parsed_data.get("nmd_escape_truncation_fraction") or 0)
+        except (TypeError, ValueError):
+            current_frac = 0.0
+        if cryptic_frac is not None and abs(current_frac - cryptic_frac) < 1e-9:
+            parsed_data["nmd_escape_truncation_fraction"] = 0.0
+        apply_stop_lost_extension(parsed_data)
+        _drop_splice_product_nmd_basis(parsed_data)
+        return True
+
+    if "start_lost" in csq:
+        cryptic_stop = _cryptic_stop_aa(parsed_data)
+        try:
+            current_stop = int(parsed_data.get("novel_stop_aa") or 0)
+        except (TypeError, ValueError):
+            current_stop = 0
+        if cryptic_stop and current_stop == cryptic_stop:
+            parsed_data.pop("novel_stop_aa", None)
+        cg = parsed_data.get("cryptic_gain_outcome") if isinstance(parsed_data.get("cryptic_gain_outcome"), dict) else {}
+        try:
+            cryptic_frac = float(cg.get("truncation_fraction"))
+        except (TypeError, ValueError):
+            cryptic_frac = None
+        try:
+            current_frac = float(parsed_data.get("nmd_escape_truncation_fraction") or 0)
+        except (TypeError, ValueError):
+            current_frac = 0.0
+        if cryptic_frac is not None and abs(current_frac - cryptic_frac) < 1e-9:
+            parsed_data.pop("nmd_escape_truncation_fraction", None)
+        _drop_splice_product_nmd_basis(parsed_data)
+        return False
+    return False
 
 
 def formalize_frameshift_ptc(

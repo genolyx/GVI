@@ -275,7 +275,7 @@ def _codon_aligned_end(pos, ceiling):
 
 
 def _exonic_edge_bases(parsed_data, snv, cds, coding_exons):
-    """Exon|GT|intron or intron|AG|exon when the SNV is the first or last 1–2 nt of an exon."""
+    """Exon|GT|intron or intron|AG|exon when the SNV is in the first or last 3 nt of an exon."""
     pos = snv["anchor"]
     exon = _exon_at(coding_exons, pos)
     if exon is None:
@@ -285,9 +285,9 @@ def _exonic_edge_bases(parsed_data, snv, cds, coding_exons):
         end_cds = int(exon["end_cds"])
     except (KeyError, TypeError, ValueError):
         return None
-    if pos - start_cds <= 1:
+    if pos - start_cds <= 2:
         side = "acceptor"
-    elif end_cds - pos <= 1:
+    elif end_cds - pos <= 2:
         side = "donor"
     else:
         return None
@@ -827,7 +827,9 @@ def _window_base(base, alt: bool):
     cds = base.get("cds") if isinstance(base.get("cds"), int) and base["cds"] > 0 else None
     kind = base.get("kind") or "exon"
     nt = (base.get("nt") if alt else (base.get("ref_nt") or base.get("nt"))) or ""
-    if alt and base.get("changed"):
+    if alt and base.get("exon_deleted"):
+        kind = "exon_deleted"
+    elif alt and base.get("changed"):
         if kind == "deleted":
             kind, nt = "gap", "·"
         else:
@@ -1052,14 +1054,50 @@ def _paint_alt_product(alt_bases, deletion_start):
     return acids
 
 
+def _mark_cryptic_exon_tip(bases, parsed_data):
+    """Hatch the exon tip a cryptic acceptor/donor gain excises."""
+    if not parsed_data.get("splice_viz_exon_internal_cryptic"):
+        return []
+    gain = parsed_data.get("cryptic_gain_outcome") or {}
+    try:
+        deleted = int(gain.get("deleted_nt") or 0)
+        new_site = int(gain.get("new_site_cdna") or 0)
+    except (TypeError, ValueError):
+        return []
+    if deleted <= 0 or new_site <= 0:
+        return []
+    donor = "donor" in str(gain.get("cryptic_type") or "").lower()
+    if donor:
+        lo, hi = new_site + 1, new_site + deleted
+    else:
+        lo, hi = new_site - deleted, new_site - 1
+    start_i = None
+    end_i = None
+    for index, base in enumerate(bases):
+        cds = base.get("cds")
+        if isinstance(cds, int) and lo <= cds <= hi:
+            base["exon_deleted"] = True
+            if start_i is None:
+                start_i = index
+            end_i = index + 1
+    if start_i is None:
+        return []
+    return [{
+        "start": start_i,
+        "end": end_i,
+        "kind": "exon_skip",
+        "label": f"{hi - lo + 1} nt excised",
+    }]
+
+
 def _window_note(kind, bases, c_dot):
     changed = next((base for base in bases if base.get("changed")), None)
     if kind == "exonic_edge_snv":
         donor = any(base.get("kind") == "splice_gt" for base in bases)
         site = (
-            "the last exon base before the donor GT"
+            "within the last three coding bases before the donor GT"
             if donor
-            else "the first exon base after the acceptor AG"
+            else "within the first three coding bases after the acceptor AG"
         )
         changed = next((base for base in bases if base.get("changed")), None)
         where = ""
@@ -1100,8 +1138,9 @@ def _window_subtitle(kind, bases, c_dot):
         locus = "c." + locus
     if kind in ("intronic_snv", "exonic_edge_snv"):
         acceptor = any(base.get("kind") == "splice_ag" for base in bases)
-        arrow = "intron→exon junction" if acceptor else "exon→intron junction"
-        return f"{arrow} · {locus} · mRNA/cDNA sense"
+        if acceptor:
+            return f"DNA junction · intron | AG | exon · {locus}"
+        return f"DNA junction · exon | GT | intron · {locus}"
     if kind == "frameshift":
         return f"frameshift · {locus} · mRNA/cDNA sense"
     return f"coding sequence · {locus} · mRNA/cDNA sense"
@@ -1175,8 +1214,11 @@ def _attach_window_payload(out, parsed_data, c_dot, hgvs_p, stop_aa):
     out["layout"] = "intron_exon_junction" if junction else "coding"
     out["title"] = " ".join(part for part in (gene, c_dot) if part) or "Sequence map"
     if span:
-        side = "intron→exon junction" if span.get("side") == "acceptor" else "exon→intron junction"
-        out["subtitle"] = f"{side} · {c_dot} · mRNA/cDNA sense"
+        dinuc = "AG" if span.get("side") == "acceptor" else "GT"
+        if span.get("side") == "acceptor":
+            out["subtitle"] = f"DNA junction · intron | {dinuc} | exon · {c_dot}"
+        else:
+            out["subtitle"] = f"DNA junction · exon | {dinuc} | intron · {c_dot}"
         out["note"] = _junction_deletion_note(c_dot, span)
     elif kind in ("missense", "inframe_delins"):
         positions = [base["cds"] for base in bases if isinstance(base.get("cds"), int)]
@@ -1298,6 +1340,7 @@ def build_sequence_map_viz(parsed_data, synonym_c_dots=None):
     elif is_simple_snv and snv["anchor"] > 0:
         edge_bases = _exonic_edge_bases(parsed_data, snv, cds, coding_exons)
         if edge_bases:
+            tip_spans = _mark_cryptic_exon_tip(edge_bases, parsed_data)
             out.update({
                 "eligible": True,
                 "kind": "exonic_edge_snv",
@@ -1305,6 +1348,9 @@ def build_sequence_map_viz(parsed_data, synonym_c_dots=None):
                 "aa": _complete_codons(edge_bases),
                 "gene_strip": _gene_strip(coding_exons, snv["anchor"], None),
             })
+            if tip_spans:
+                out["alt_spans"] = tip_spans
+                out["cryptic_splice_product"] = True
         else:
             # A substitution keeps the reading frame. Only the edited residue is
             # marked, and a synonymous codon is not marked at all.

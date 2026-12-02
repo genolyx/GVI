@@ -44,7 +44,8 @@ from vc_engine.truncation import (
     is_severe_loss,
     is_start_loss_reinit_viable,
     parse_frameshift_hgvs,
-    relock_exonic_indel_frameshift_fields,
+    coding_allele_owns_primary,
+    restore_coding_allele_primary_fields,
     resolved_ptc_stop_aa,
     truncation_pct_display,
 )
@@ -135,20 +136,26 @@ def _append_splice_product_logic_sections(sections, parsed_data, include_deep_in
 
 
 def _coding_indel_frameshift_owns_truncation(parsed_data):
-    """Direct exonic del/dup/ins frameshift PTC owns trunc fields; splice is secondary."""
-    if not parsed_data:
-        return False
-    if parsed_data.get("exonic_indel_frameshift_primary"):
-        return True
-    csq = str(parsed_data.get("consequence") or "").lower()
-    if csq not in ("frameshift", "nonsense"):
-        return False
-    s = re.sub(r"\s+", "", str(parsed_data.get("c_dot") or "")).lower()
-    if not re.search(r"c\.-?\d+.*(?:del|dup|ins|inv)", s):
-        return False
-    if re.search(r"c\.-?\d+[\+\-]\d", s):
-        return False
-    return True
+    """Coding LOF owns trunc fields. Splice cryptic / exon-skip stays secondary.
+
+    Kept under this name so existing call sites early-return for nonsense,
+    frameshift, in-frame, stop-lost, and coding start-lost — not only indels.
+    Junction HGVS and splice-mediated first-exon start loss stay on the splice track.
+    """
+    return coding_allele_owns_primary(parsed_data)
+
+
+_ALT_SPLICE_NARRATIVE_PREFIX = "Alternate splice product (coding allele is primary). "
+
+
+def _prefix_alternate_splice_narrative(parsed_data):
+    """Mark the SpliceAI sentence as the alternate product when coding owns Product 1."""
+    if not coding_allele_owns_primary(parsed_data):
+        return
+    text = str(parsed_data.get("spliceai_narrative") or "").strip()
+    if not text or text.startswith("Alternate splice product (coding allele is primary)"):
+        return
+    parsed_data["spliceai_narrative"] = _ALT_SPLICE_NARRATIVE_PREFIX + text
 
 
 def _frameshift_ptc_geometry_line(parsed_data):
@@ -173,9 +180,10 @@ def _frameshift_ptc_geometry_line(parsed_data):
 
 
 def _label_coding_fs_splice_as_product2(parsed_data):
-    """Splice models stay Product 2 when the coding frameshift PTC is primary."""
-    if not parsed_data or not parsed_data.get("exonic_indel_frameshift_primary"):
+    """Splice models stay Product 2 when the coding allele is the primary product."""
+    if not parsed_data or not coding_allele_owns_primary(parsed_data):
         return
+    parsed_data["coding_allele_owns_primary"] = True
     keys = (
         "splice_frame_math",
         "splice_frame_math_exon_skip_ref",
@@ -995,6 +1003,130 @@ def _decode_cds_triplet(dna3):
 _EXON_INTERNAL_CRYPTIC_GAIN_THRESHOLD = 0.20
 
 
+def _exon_tip_codon_aligned(ex_start, new_site, use_donor, deleted_nt):
+    """True when the excised tip starts and ends on codon boundaries."""
+    try:
+        deleted = int(deleted_nt)
+        start = int(ex_start)
+        site = int(new_site)
+    except (TypeError, ValueError):
+        return False
+    if deleted <= 0 or deleted % 3 != 0:
+        return False
+    if use_donor:
+        return site % 3 == 0
+    return (start - 1) % 3 == 0
+
+
+def _hgvs_p_from_inframe_cds_pair(ref_cds, mut_cds):
+    """Protein HGVS from the reference and in-frame mutant translations.
+
+    A 3 nt tip that is not codon-aligned removes parts of two residues and
+    leaves one new codon (p.Glu1052_Pro1053delinsAla), not p.Glu1052del.
+    """
+    ref = list(_translate_cds_aas(ref_cds))
+    mut = list(_translate_cds_aas(mut_cds))
+    if ref and ref[-1] == '*':
+        ref = ref[:-1]
+    if mut and mut[-1] == '*':
+        mut = mut[:-1]
+    if not ref or not mut:
+        return ''
+    left = 0
+    while left < len(ref) and left < len(mut) and ref[left] == mut[left]:
+        left += 1
+    right_ref = len(ref)
+    right_mut = len(mut)
+    while right_ref > left and right_mut > left and ref[right_ref - 1] == mut[right_mut - 1]:
+        right_ref -= 1
+        right_mut -= 1
+    if left >= right_ref and left >= right_mut:
+        return ''
+
+    def three(aa):
+        return _AA_ONE_TO_THREE.get(aa, 'Xaa')
+
+    alt = ''.join(three(aa) for aa in mut[left:right_mut])
+    if right_ref == left:
+        if left <= 0 or left >= len(ref):
+            return ''
+        return f"p.{three(ref[left - 1])}{left}_{three(ref[left])}{left + 1}ins{alt}"
+    ref_lo = left + 1
+    ref_hi = right_ref
+    if ref_lo == ref_hi:
+        ref_part = f"p.{three(ref[left])}{ref_lo}"
+    else:
+        ref_part = f"p.{three(ref[left])}{ref_lo}_{three(ref[right_ref - 1])}{ref_hi}"
+    if right_mut == left:
+        return ref_part + 'del'
+    if ref_lo == ref_hi and right_mut == left + 1:
+        return f"p.{three(ref[left])}{ref_lo}{three(mut[left])}"
+    return ref_part + 'delins' + alt
+
+
+def _transcript_snv_alleles(cds, cds_pos, ref, alt):
+    """Transcript-oriented SNV alleles.
+
+    ``ref`` / ``alt`` are forward-genomic after strand normalization. On a
+    minus-strand gene the CDS base is the complement, and the mutant
+    dinucleotide only exists after that complement is applied.
+    """
+    ref = str(ref or '').upper()
+    alt = str(alt or '').upper()
+    comp = {'A': 'T', 'T': 'A', 'G': 'C', 'C': 'G', 'N': 'N'}
+    try:
+        pos = int(cds_pos)
+    except (TypeError, ValueError):
+        return ref, alt
+    seq = str(cds or '').upper()
+    if (
+        len(ref) == 1 and len(alt) == 1
+        and 0 < pos <= len(seq)
+        and ref != seq[pos - 1]
+        and comp.get(ref, '') == seq[pos - 1]
+    ):
+        return comp[ref], comp.get(alt, alt)
+    return ref, alt
+
+
+def _snap_exon_internal_gain_site(mut_cds, new_site, *, use_donor, slack=8, variant_index_0=None):
+    """Snap a cryptic gain onto AG/GT in the mutant CDS.
+
+    Acceptor: the AG is the two bases immediately 5′ of the first retained
+    exon nucleotide. Donor: the GT is the two bases immediately 3′ of the last
+    retained exon nucleotide. A dinucleotide that contains the substituted
+    base wins over a nearby codon AG/GT.
+    """
+    seq = str(mut_cds or '').upper()
+    try:
+        site = int(new_site)
+    except (TypeError, ValueError):
+        return None
+    if len(seq) < 2:
+        return None
+    dinuc = 'GT' if use_donor else 'AG'
+    center = site if use_donor else site - 3
+    ranked = []
+    for delta in range(-int(slack), int(slack) + 1):
+        index = center + delta
+        if index < 0 or index > len(seq) - 2:
+            continue
+        if seq[index:index + 2] != dinuc:
+            continue
+        created = (
+            variant_index_0 is not None
+            and index <= int(variant_index_0) <= index + 1
+        )
+        ranked.append((0 if created else 1, abs(delta), index))
+    if not ranked:
+        return None
+    ranked.sort()
+    hit = ranked[0][2]
+    if use_donor:
+        return int(hit)
+    return int(hit) + 3
+
+
 def _resolve_exon_internal_cryptic_outcome(http_session, parsed_data):
     """
     Sequence-level "what if the new splice site is used?" resolver for variants
@@ -1252,6 +1384,7 @@ def _resolve_exon_internal_cryptic_outcome(http_session, parsed_data):
     if cds_seq:
         ref = (parsed_data.get('ref') or '').upper()
         alt = (parsed_data.get('alt') or '').upper()
+        ref, alt = _transcript_snv_alleles(cds_seq, cds_pos, ref, alt)
         if (
             len(ref) == 1 and len(alt) == 1
             and 1 <= cds_pos <= len(cds_seq)
@@ -1260,6 +1393,28 @@ def _resolve_exon_internal_cryptic_outcome(http_session, parsed_data):
             mutated_full = cds_seq[:cds_pos - 1] + alt + cds_seq[cds_pos:]
         else:
             mutated_full = cds_seq
+
+        if str(_kind).endswith('_gain') and not whole_exon_skip:
+            snapped = _snap_exon_internal_gain_site(
+                mutated_full,
+                new_site_cdna,
+                use_donor=use_donor,
+                variant_index_0=cds_pos - 1,
+            )
+            if snapped is not None and ex_start <= snapped <= ex_end:
+                new_site_cdna = snapped
+                if use_donor:
+                    deleted_nt = ex_end - new_site_cdna
+                else:
+                    deleted_nt = new_site_cdna - ex_start
+                if deleted_nt <= 0:
+                    return
+                in_frame = (deleted_nt % 3 == 0)
+                aa_lost = deleted_nt // 3 if in_frame else None
+                if use_donor:
+                    first_changed_codon_pos = (new_site_cdna // 3) + 1
+                else:
+                    first_changed_codon_pos = ((ex_start - 1) // 3) + 1
 
         if whole_exon_skip:
             mutant_cds = mutated_full[:ex_start - 1] + mutated_full[ex_end:]
@@ -1430,21 +1585,28 @@ def _resolve_exon_internal_cryptic_outcome(http_session, parsed_data):
                 truncation_fraction = c_terminal_loss_fraction(int(new_stop_aa), int(p_len))
 
         elif in_frame and aa_lost is not None:
-            # In-frame internal deletion only — predict residue range removed.
-            last_deleted_codon_pos = first_changed_codon_pos + aa_lost - 1
-            try:
-                ld0 = (last_deleted_codon_pos - 1) * 3
-                last_aa3 = ''
-                if 0 <= ld0 + 3 <= len(cds_seq):
-                    _, last_aa3 = _decode_cds_triplet(cds_seq[ld0:ld0 + 3])
-            except Exception:
-                last_aa3 = ''
-            n_aa3 = native_aa3 or 'Xaa'
-            l_aa3 = last_aa3 or 'Xaa'
-            if last_deleted_codon_pos == first_changed_codon_pos:
-                hgvs_p = f"p.{n_aa3}{first_changed_codon_pos}del"
+            # In-frame tip. Codon-aligned deletions stay p.XaaNdel. A tip that
+            # cuts through two codons is named from the peptide alignment.
+            peptide_hgvs = ''
+            if not _exon_tip_codon_aligned(ex_start, new_site_cdna, use_donor, deleted_nt):
+                peptide_hgvs = _hgvs_p_from_inframe_cds_pair(cds_seq, mutant_cds)
+            if peptide_hgvs:
+                hgvs_p = peptide_hgvs
             else:
-                hgvs_p = f"p.{n_aa3}{first_changed_codon_pos}_{l_aa3}{last_deleted_codon_pos}del"
+                last_deleted_codon_pos = first_changed_codon_pos + aa_lost - 1
+                try:
+                    ld0 = (last_deleted_codon_pos - 1) * 3
+                    last_aa3 = ''
+                    if 0 <= ld0 + 3 <= len(cds_seq):
+                        _, last_aa3 = _decode_cds_triplet(cds_seq[ld0:ld0 + 3])
+                except Exception:
+                    last_aa3 = ''
+                n_aa3 = native_aa3 or 'Xaa'
+                l_aa3 = last_aa3 or 'Xaa'
+                if last_deleted_codon_pos == first_changed_codon_pos:
+                    hgvs_p = f"p.{n_aa3}{first_changed_codon_pos}del"
+                else:
+                    hgvs_p = f"p.{n_aa3}{first_changed_codon_pos}_{l_aa3}{last_deleted_codon_pos}del"
             if p_len > 0 and aa_lost is not None:
                 truncated_protein_length = max(0, p_len - aa_lost)
                 truncation_fraction = max(0.0, aa_lost / float(p_len))
@@ -1617,7 +1779,11 @@ def _build_exon_internal_cryptic_splice_frame_html(cg, parsed_data=None):
 
     frame_word = 'in-frame' if in_frame else 'out-of-frame'
     mech = f"exon-internal {ct_l}"
-    role = "Product 1 (primary)"
+    role = (
+        "Product 2 (alternate splice)"
+        if coding_allele_owns_primary(parsed_data)
+        else "Product 1 (primary)"
+    )
 
     geo_parts = [
         f"cryptic site at cDNA position <code>{new_site}</code> inside coding exon {ex_rank or '?'} —"
@@ -1714,6 +1880,26 @@ def _apply_exon_internal_cryptic_splice_report(parsed_data):
         parsed_data['splice_is_in_frame'] = True
     elif cg.get('in_frame') is False:
         parsed_data['splice_is_in_frame'] = False
+    if cg.get('hgvs_p'):
+        parsed_data.setdefault('junction_model_hgvs_p', cg['hgvs_p'])
+    if cg.get('ptc_exon_rank') is not None:
+        parsed_data.setdefault('junction_model_ptc_exon_rank', cg['ptc_exon_rank'])
+    # Coding allele keeps novel stop, trunc %, NMD, and hgvs_p. The cryptic
+    # block stays on the splice product (Product 2) and the junction sidecars.
+    if coding_allele_owns_primary(parsed_data):
+        if cg.get('new_stop_aa') is not None:
+            try:
+                parsed_data.setdefault('junction_model_ptc_position', int(cg['new_stop_aa']))
+            except (TypeError, ValueError):
+                pass
+        parsed_data['coding_allele_owns_primary'] = True
+        parsed_data['exon_internal_cryptic_secondary'] = True
+        parsed_data['splice_site_overlap_secondary'] = True
+        parsed_data.pop('cryptic_natural_stop_preserved', None)
+        _label_coding_fs_splice_as_product2(parsed_data)
+        _prefix_alternate_splice_narrative(parsed_data)
+        restore_coding_allele_primary_fields(parsed_data)
+        return
     tf = cg.get('truncation_fraction')
     if tf is not None:
         try:
@@ -1722,8 +1908,6 @@ def _apply_exon_internal_cryptic_splice_report(parsed_data):
             pass
     if cg.get('nmd_likely') is not None:
         parsed_data['nmd_escape'] = not bool(cg['nmd_likely'])
-    if cg.get('hgvs_p'):
-        parsed_data.setdefault('junction_model_hgvs_p', cg['hgvs_p'])
     if cg.get('new_stop_aa') is not None:
         parsed_data.setdefault('junction_model_ptc_position', cg['new_stop_aa'])
         try:
@@ -1738,8 +1922,6 @@ def _apply_exon_internal_cryptic_splice_report(parsed_data):
                 parsed_data['is_splice_frameshift'] = True
         except (TypeError, ValueError):
             pass
-    if cg.get('ptc_exon_rank') is not None:
-        parsed_data.setdefault('junction_model_ptc_exon_rank', cg['ptc_exon_rank'])
     if cg.get('nmd_likely') is not None and not parsed_data.get('nmd_decision_basis'):
         if cg['nmd_likely']:
             parsed_data['nmd_decision_basis'] = (
@@ -2281,6 +2463,7 @@ def _apply_initiator_exon_skip_start_loss(parsed_data, http_session=None):
         return False
     rank = parsed_data.get('variant_exon') or 'the first coding exon'
     parsed_data['initiator_exon_skip'] = True
+    parsed_data['start_lost_via_first_coding_exon_skip'] = True
     if parsed_data.get('splice_is_in_frame') is not True:
         parsed_data['nmd_decision_basis'] = (
             f"Skipping exon {rank} removes the initiation codon and shifts the "
@@ -2405,8 +2588,9 @@ def _apply_exon_skip_truncation_as_primary(parsed_data):
     if parsed_data.get("junction_partial_exon_primary"):
         return
     if _coding_indel_frameshift_owns_truncation(parsed_data):
-        relock_exonic_indel_frameshift_fields(parsed_data)
         _label_coding_fs_splice_as_product2(parsed_data)
+        restore_coding_allele_primary_fields(parsed_data)
+        _prefix_alternate_splice_narrative(parsed_data)
         return
     if parsed_data.get('early_oof_exon_skip_next_met'):
         return
@@ -5845,6 +6029,8 @@ def _cryptic_outcome_fs_start_aa(co):
 
 def _apply_cryptic_truncation_to_parsed_data(parsed_data, co, *, force=False):
     """Mirror cryptic / deep-intronic splice PTC onto top-level truncation banner fields."""
+    if coding_allele_owns_primary(parsed_data):
+        return
     if not co or co.get('minimal_signal') or co.get('no_stop_found'):
         return
     if co.get('natural_stop_preserved') or co.get('in_frame_exonization') or co.get('pre_atg_utr_pseudoexon'):
@@ -5922,6 +6108,9 @@ def _apply_junction_outcome_to_parsed_data(parsed_data, co):
     if not co or co.get('minimal_signal'):
         return
     if parsed_data.get('deep_intronic_splice_products_active'):
+        return
+    if coding_allele_owns_primary(parsed_data):
+        parsed_data.pop("cryptic_natural_stop_preserved", None)
         return
     in_fr = co.get('in_frame_shift', False)
     # In-frame indel that PRESERVES the native terminator: no truncation, no NMD pathway.
@@ -6050,6 +6239,10 @@ def _finalize_splice_report_narratives(parsed_data):
     and rely on structural math for numbers + ordering.
     """
     _label_coding_fs_splice_as_product2(parsed_data)
+    if coding_allele_owns_primary(parsed_data):
+        restore_coding_allele_primary_fields(parsed_data)
+        _prefix_alternate_splice_narrative(parsed_data)
+        return
     sfm = (parsed_data.get('splice_frame_math') or '').strip()
     if not sfm:
         return
@@ -6490,7 +6683,7 @@ def _exonic_coding_cdot(c_dot):
 
 
 def _exonic_edge_splice_role(parsed_data):
-    """Coding SNV with no c.N± offset: first 1–2 nt of an exon are the acceptor edge, last 1–2 the donor edge."""
+    """Coding SNV with no c.N± offset: first 3 nt of an exon are the acceptor edge, last 3 the donor edge."""
     if not isinstance(parsed_data, dict):
         return None
     c_dot = parsed_data.get('c_dot') or ''
@@ -6515,9 +6708,9 @@ def _exonic_edge_splice_role(parsed_data):
             continue
         if start <= 0 or end < start or not (start <= pos <= end):
             continue
-        if pos - start <= 1:
+        if pos - start <= 2:
             return 'acceptor'
-        if end - pos <= 1:
+        if end - pos <= 2:
             return 'donor'
         return None
     return None
@@ -6566,19 +6759,27 @@ def _apply_exonic_edge_splice_region_note(parsed_data):
             break
     _ag, al, _dg, dl = _spliceai_scores_4(parsed_data)
     if role == "acceptor":
-        which = "the first base" if pos and pos == exon_start else "the second base"
+        offset = (pos - exon_start) if pos and exon_start else 0
+        which = {0: "the first base", 1: "the second base", 2: "the third base"}.get(
+            offset, "an exon-edge base"
+        )
+        ag_anchor = exon_start or pos
         where = (
             f"{which} of exon {rank}"
             + (f" (c.{pos})" if pos else "")
-            + f", on the exon side of the acceptor. The AG at c.{pos}-2/c.{pos}-1 is unchanged."
+            + f", on the exon side of the acceptor. The AG at c.{ag_anchor}-2/c.{ag_anchor}-1 is unchanged."
         )
         loss_name, loss, dp_raw = "DS_AL", al, parsed_data.get("spliceai_dp_al")
     else:
-        which = "the last base" if pos and pos == exon_end else "the second-to-last base"
+        offset = (exon_end - pos) if pos and exon_end else 0
+        which = {0: "the last base", 1: "the second-to-last base", 2: "the third-to-last base"}.get(
+            offset, "an exon-edge base"
+        )
+        gt_anchor = exon_end or pos
         where = (
             f"{which} of exon {rank}"
             + (f" (c.{pos})" if pos else "")
-            + f", on the exon side of the donor. The GT at c.{pos}+1/c.{pos}+2 is unchanged."
+            + f", on the exon side of the donor. The GT at c.{gt_anchor}+1/c.{gt_anchor}+2 is unchanged."
         )
         loss_name, loss, dp_raw = "DS_DL", dl, parsed_data.get("spliceai_dp_dl")
     try:
@@ -11101,14 +11302,8 @@ def _pack_exon_internal_junction_align_ctx(
         var_idx = cds_pos - lo if ex_start <= cds_pos <= ex_end else None
     else:
         del_lo, del_hi = ex_start, new_site - 1
-        cryptic_idx = new_site - 1 - lo
+        cryptic_idx = new_site - 2 - lo
         var_idx = cds_pos - lo if ex_start <= cds_pos <= ex_end else None
-
-    cryptic_idx = _snap_cryptic_site_in_seq(
-        window.upper(), cryptic_idx, is_donor=use_donor, slack=10,
-    )
-    if cryptic_idx < 0:
-        cryptic_idx = (new_site - lo) if use_donor else (new_site - 1 - lo)
 
     # Translate ref/alt into transcript orientation. parsed_data['ref'] / ['alt']
     # carry forward-genomic-strand alleles after _normalize_to_forward_strand,
@@ -11116,14 +11311,7 @@ def _pack_exon_internal_junction_align_ctx(
     # NLRP3), the genomic G>T is transcript C>A and vice versa, so we need to
     # complement before substituting — otherwise the mutant strand keeps the WT
     # base and the variant is invisible on the map.
-    _COMP = {'A': 'T', 'T': 'A', 'G': 'C', 'C': 'G', 'N': 'N'}
-    tx_ref, tx_alt = ref, alt
-    if (len(ref) == 1 and len(alt) == 1 and ex_start <= cds_pos <= ex_end
-            and 0 < cds_pos <= len(cds)):
-        txn_base = cds[cds_pos - 1]
-        if ref and ref != txn_base and _COMP.get(ref, '') == txn_base:
-            tx_ref = _COMP.get(ref, ref)
-            tx_alt = _COMP.get(alt, alt)
+    tx_ref, tx_alt = _transcript_snv_alleles(cds, cds_pos, ref, alt)
 
     ref_bases, ref_spans, ref_markers = _bases_from_window(window)
     mut_seq = window
@@ -11132,6 +11320,11 @@ def _pack_exon_internal_junction_align_ctx(
             and cds[cds_pos - 1] == tx_ref):
         mut_seq = window[:cds_pos - lo] + tx_alt + window[cds_pos - lo + 1:]
         sub_applied = True
+    snapped_idx = _snap_cryptic_site_in_seq(
+        mut_seq.upper(), cryptic_idx, is_donor=use_donor, slack=10,
+    )
+    if snapped_idx >= 0:
+        cryptic_idx = snapped_idx
     mut_bases, mut_spans, mut_markers = _bases_from_window(
         mut_seq, deleted_lo=del_lo, deleted_hi=del_hi, cryptic_idx=cryptic_idx, var_idx=var_idx,
     )
@@ -14030,7 +14223,11 @@ def _build_splice_viz_payload(parsed_data):
                 continue
             if _es > 0 and _ee >= _es and _es <= new_site_cdna <= _ee:
                 _exon_len = max(1, _ee - _es + 1)
-                _frac = (new_site_cdna - _es + 1) / float(_exon_len)
+                _ct_early = str(cg.get('cryptic_type') or '').lower()
+                if 'donor' in _ct_early:
+                    _frac = (_exon_len - cg_dn) / float(_exon_len)
+                else:
+                    _frac = cg_dn / float(_exon_len)
                 ei_cut_fraction = max(0.0, min(1.0, _frac))
                 _ct = str(cg.get('cryptic_type') or '').lower()
                 ei_cut_side = 'donor' if 'donor' in _ct else (

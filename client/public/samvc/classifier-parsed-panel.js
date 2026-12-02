@@ -720,10 +720,74 @@
     );
   }
 
+  // Coding LOF owns Product 1. SpliceAI cryptic / exon-skip is Product 2 unless
+  // the HGVS is a real junction (c.N+/-k) or start loss is the first-exon skip.
+  function codingLofOwnsPrimaryProduct(pd) {
+    if (!pd) return false;
+    if (pd.exonic_indel_frameshift_primary) return true;
+    if (pd.start_lost_via_first_coding_exon_skip) return false;
+    const c = String(pd.consequence || '').toLowerCase();
+    const cDot = String(pd.c_dot || '');
+    if (/c\.-?\d+[+-]\d/.test(cDot.replace(/\s+/g, ''))) return false;
+    if (pd.exon_internal_cryptic_secondary || pd.splice_site_overlap_secondary) {
+      if (
+        c.includes('nonsense')
+        || c.includes('stop_gain')
+        || c.includes('frameshift')
+        || c.includes('inframe')
+        || c.includes('stop_lost')
+        || c.includes('start_lost')
+        || (pd.inframe_coding_outcome && pd.inframe_coding_outcome.kind)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function plainCodingInframe(pd) {
+    if (!codingLofOwnsPrimaryProduct(pd)) return false;
+    const c = String(pd.consequence || '').toLowerCase();
+    const info = pd.inframe_coding_outcome;
+    const inframe = c.includes('inframe') || (info && info.kind);
+    if (!inframe) return false;
+    if (info && info.has_ptc) return false;
+    const hp = String(pd.hgvs_p || '');
+    if (/fs/i.test(hp)) return false;
+    if ((/Ter|\*/i.test(hp)) && /delins|ins/i.test(hp)) return false;
+    return true;
+  }
+
+  function resolveCodingNonsenseStop(pd) {
+    if (!codingLofOwnsPrimaryProduct(pd)) return null;
+    const c = String(pd.consequence || '').toLowerCase();
+    const hp = String(pd.hgvs_p || '');
+    let stop = 0;
+    let label = hp;
+    const ter = hp.match(/p\.(?:([A-Z][a-z]{2})(\d+)(?:\*|Ter)|([A-Z*])(\d+)\*)/i);
+    if (ter && (c.includes('nonsense') || c.includes('stop_gain') || !c.includes('frameshift'))) {
+      stop = parseInt(ter[2] || ter[4], 10);
+    }
+    if (!stop && pd.inframe_coding_outcome && pd.inframe_coding_outcome.has_ptc) {
+      stop = parseInt(pd.inframe_coding_outcome.start_pos, 10);
+    }
+    if (!stop) return null;
+    if (c.includes('frameshift')) return null;
+    const plen = Number(pd.protein_length);
+    let frac = null;
+    if (Number.isFinite(plen) && plen > 0 && stop > 0 && stop <= plen) {
+      frac = 1 - (stop / plen);
+    }
+    return { stop: stop, frac: frac, plen: plen, label: label };
+  }
+
   // Coding indel frameshift PTC (p.Asp27AlafsTer18 → onset 27, stop 44).
   // Percent and stop come from HGVS, never from a splice junction or exon-skip PTC.
   function resolveCodingFsTer(pd) {
-    if (!pd || !pd.exonic_indel_frameshift_primary) return null;
+    if (!pd) return null;
+    const c = String(pd.consequence || '').toLowerCase();
+    const ownsFs = pd.exonic_indel_frameshift_primary || (codingLofOwnsPrimaryProduct(pd) && c.includes('frameshift'));
+    if (!ownsFs) return null;
     const m = String(pd.hgvs_p || '').match(
       /p\.([A-Z][a-z]{2}|[A-Z*])(\d+)(?:[A-Z][a-z]{2}|[A-Z])?fs(?:Ter|\*)(\d+)/i
     );
@@ -1084,9 +1148,15 @@ if (vExon && nmdTotal) {
 
 let nmdPill = '';
 const csq = res.parsed_data.original_consequence || res.parsed_data.consequence || '';
-if (res.parsed_data.cryptic_natural_stop_preserved) {
+const codingOwnsPrimary = codingLofOwnsPrimaryProduct(res.parsed_data);
+const codingPlainInframe = plainCodingInframe(res.parsed_data);
+if (codingPlainInframe) {
+    const inframeTip = (res.parsed_data.inframe_coding_outcome && res.parsed_data.inframe_coding_outcome.verdict_short)
+        || 'No PTC; NMD does not apply. Reading frame preserved → native stop codon retained, transcript stable.';
+    nmdPill = `<span class="data-pill" title="${esc(inframeTip)}" style="border-color: rgba(125, 211, 252, 0.5); color: #bae6fd; background: rgba(56, 189, 248, 0.08);">NMD: <strong style="color:#bae6fd;">No PTC; NMD does not apply</strong></span>`;
+} else if (!codingOwnsPrimary && res.parsed_data.cryptic_natural_stop_preserved) {
     nmdPill = `<span class="data-pill" title="No premature termination codon — the cryptic splice is in-frame and the native stop codon is preserved (just shifted by N/3 codons). NMD requires a PTC, so it is not applicable here." style="border-color: rgba(125, 211, 252, 0.5); color: #bae6fd; background: rgba(56, 189, 248, 0.08);">NMD: <strong style="color:#bae6fd;">N/A (no PTC)</strong></span>`;
-} else if (csq.includes('nonsense') || csq.includes('frameshift') || csq.includes('stop_lost') || String(res.parsed_data.consequence || '').includes('stop_lost') || res.parsed_data.stop_lost_extension || res.parsed_data.is_splice_frameshift || res.parsed_data.splice_is_in_frame === false || csq === 'start_lost') {
+} else if (csq.includes('nonsense') || csq.includes('stop_gain') || csq.includes('frameshift') || csq.includes('stop_lost') || String(res.parsed_data.consequence || '').includes('stop_lost') || res.parsed_data.stop_lost_extension || (!codingOwnsPrimary && (res.parsed_data.is_splice_frameshift || res.parsed_data.splice_is_in_frame === false)) || csq === 'start_lost' || String(res.parsed_data.consequence || '') === 'start_lost' || (res.parsed_data.inframe_coding_outcome && res.parsed_data.inframe_coding_outcome.has_ptc)) {
     const nmdPredicted = !res.parsed_data.nmd_escape;
     const nmdTip = esc(res.parsed_data.nmd_decision_basis || (
         nmdPredicted
@@ -1102,7 +1172,7 @@ if (res.parsed_data.cryptic_natural_stop_preserved) {
 }
 
 let inframePreservedPill = '';
-if (res.parsed_data.cryptic_natural_stop_preserved) {
+if (!codingOwnsPrimary && res.parsed_data.cryptic_natural_stop_preserved) {
     const aaChange = res.parsed_data.cryptic_net_aa_change || '';
     const stopAa = res.parsed_data.cryptic_preserved_stop_aa_pos;
     const insBp = (res.parsed_data.cryptic_inserted_cdna || '').length;
@@ -1115,7 +1185,13 @@ if (res.parsed_data.cryptic_natural_stop_preserved) {
 let truncPill = '';
 let truncSkipIsoLbl = '';
 const codingFsLock = resolveCodingFsTer(res.parsed_data);
-if (codingFsLock) {
+const codingNonsenseLock = resolveCodingNonsenseStop(res.parsed_data);
+const _crypticGain = res.parsed_data.cryptic_gain_outcome || {};
+const _crypticStop = Number(_crypticGain.new_stop_aa);
+const _crypticFrac = Number(_crypticGain.truncation_fraction);
+const crypticStoleStop = codingOwnsPrimary && Number.isFinite(_crypticStop) && _crypticStop > 0
+    && Number(res.parsed_data.novel_stop_aa) === _crypticStop;
+if (codingFsLock || codingNonsenseLock || codingOwnsPrimary) {
     truncSkipIsoLbl = '';
     inframePreservedPill = '';
 } else if (res.parsed_data.spliceai_competing_splice_isoforms && res.parsed_data.exon_skip_oof_ptc_aa != null) {
@@ -1123,7 +1199,7 @@ if (codingFsLock) {
 }
 const _truncFracRaw = Number(res.parsed_data.nmd_escape_truncation_fraction);
 const _pLenForExt = Number(res.parsed_data.protein_length);
-const _novelStopForExt = Number(res.parsed_data.novel_stop_aa);
+const _novelStopForExt = crypticStoleStop ? NaN : Number(res.parsed_data.novel_stop_aa);
 const _pastNativeStop = (
     Number.isFinite(_pLenForExt) && _pLenForExt > 0
     && Number.isFinite(_novelStopForExt) && _novelStopForExt > _pLenForExt
@@ -1142,7 +1218,17 @@ const _stopLostUnknown = (
     && !!res.parsed_data.protein_extension
     && !(Number.isFinite(_novelStopForExt) && Number.isFinite(_pLenForExt) && _novelStopForExt > _pLenForExt)
 );
-if (codingFsLock && codingFsLock.frac != null && codingFsLock.frac > 0 && codingFsLock.stop <= codingFsLock.plen) {
+if (codingPlainInframe) {
+    truncPill = '';
+} else if (codingNonsenseLock && codingNonsenseLock.frac != null && codingNonsenseLock.frac > 0) {
+    const pct = (codingNonsenseLock.frac * 100).toFixed(1);
+    const showStop = `stop ${codingNonsenseLock.stop} / ${codingNonsenseLock.plen}`;
+    const ptcLabel = codingNonsenseLock.label || res.parsed_data.hgvs_p || '';
+    const ptcSuffix = ptcLabel
+        ? ` &middot; <span style="color:#fca5a5;background:rgba(239,68,68,0.12);padding:1px 6px;border-radius:3px;font-weight:600;">${esc(ptcLabel)}</span>`
+        : '';
+    truncPill = `<span class="data-pill" style="border-color: #fca5a5; color: #fca5a5; background: rgba(239, 68, 68, 0.1);">Truncated: <strong style="color: #fca5a5;">${pct}% (${showStop})</strong>${ptcSuffix}</span>`;
+} else if (codingFsLock && codingFsLock.frac != null && codingFsLock.frac > 0 && codingFsLock.stop <= codingFsLock.plen) {
     const pct = (codingFsLock.frac * 100).toFixed(1);
     const showStop = `${codingFsLock.aa}${codingFsLock.onset} → stop ${codingFsLock.stop} (fsTer${codingFsLock.n}) / ${codingFsLock.plen}`;
     const ptcLabel = res.parsed_data.hgvs_p || '';
@@ -1192,8 +1278,25 @@ if (codingFsLock && codingFsLock.frac != null && codingFsLock.frac > 0 && coding
     } else {
         truncPill = `<span class="data-pill" title="${esc(expl)}" style="border-color: #fcd34d; color: #fde68a; background: rgba(251, 191, 36, 0.10);">Extends the protein: <strong style="color: #fde68a;">+${extPct}%</strong> past the native stop (${productBit}) · novel Ter ${novelStop} in the 3′ UTR${ptcSuffix}</span>`;
     }
-} else if (!res.parsed_data.cryptic_natural_stop_preserved && res.parsed_data.nmd_escape_truncation_fraction > 0 && isTruncatingConsequence(res.parsed_data)) {
-    const pct = (res.parsed_data.nmd_escape_truncation_fraction * 100).toFixed(1);
+} else if (
+    !codingPlainInframe
+    && !(
+        codingOwnsPrimary
+        && String(res.parsed_data.consequence || '').includes('stop_lost')
+        && Number.isFinite(_crypticFrac)
+        && Math.abs(Number(res.parsed_data.nmd_escape_truncation_fraction) - _crypticFrac) < 1e-6
+    )
+    && (codingOwnsPrimary || !res.parsed_data.cryptic_natural_stop_preserved)
+    && res.parsed_data.nmd_escape_truncation_fraction > 0
+    && isTruncatingConsequence(res.parsed_data)
+) {
+    let pctNum = Number(res.parsed_data.nmd_escape_truncation_fraction);
+    if (codingOwnsPrimary && String(res.parsed_data.consequence || '') === 'start_lost') {
+        const nmet = Number(res.parsed_data.next_methionine_position);
+        const plenN = Number(res.parsed_data.protein_length);
+        if (nmet > 0 && plenN > 0) pctNum = nmet / plenN;
+    }
+    const pct = (pctNum * 100).toFixed(1);
     const pLen = res.parsed_data.protein_length;
     // Prefer the cryptic-splice / junction PTC fields over the canonical
     // protein_start when they exist, because canonical can carry a
@@ -1228,7 +1331,7 @@ if (codingFsLock && codingFsLock.frac != null && codingFsLock.frac > 0 && coding
             fsOnset = novelStop - d_aas;
         }
         let stopPos = null;
-        const codingFsOwnsStop = !!res.parsed_data.exonic_indel_frameshift_primary;
+        const codingFsOwnsStop = codingOwnsPrimary;
         if (!codingFsOwnsStop && Number.isFinite(junctionPTC) && junctionPTC > 0) stopPos = junctionPTC;
         else if (!codingFsOwnsStop && Number.isFinite(exonSkipPTC) && exonSkipPTC > 0) stopPos = exonSkipPTC;
         else if (Number.isFinite(novelStop) && novelStop > 0) stopPos = novelStop;
@@ -1265,11 +1368,29 @@ if (codingFsLock && codingFsLock.frac != null && codingFsLock.frac > 0 && coding
 
 let truncThresholdPill = '';
 const TRUNC_SEVERE_THRESHOLD = 0.10;
-const truncFracVal = (codingFsLock && codingFsLock.frac != null)
-    ? codingFsLock.frac
-    : (Number(res.parsed_data.nmd_escape_truncation_fraction) || 0);
+let truncFracVal = (codingNonsenseLock && codingNonsenseLock.frac != null)
+    ? codingNonsenseLock.frac
+    : (codingFsLock && codingFsLock.frac != null)
+        ? codingFsLock.frac
+        : (Number(res.parsed_data.nmd_escape_truncation_fraction) || 0);
+if (codingPlainInframe) truncFracVal = 0;
+if (codingOwnsPrimary && String(res.parsed_data.consequence || '').includes('start_lost')) {
+    const _nmetOwn = Number(res.parsed_data.next_methionine_position);
+    const _plenOwn = Number(res.parsed_data.protein_length);
+    if (_nmetOwn > 0 && _plenOwn > 0) truncFracVal = _nmetOwn / _plenOwn;
+    else if (Number.isFinite(_crypticFrac) && Math.abs(truncFracVal - _crypticFrac) < 1e-6) truncFracVal = 0;
+}
+if (
+    codingOwnsPrimary
+    && String(res.parsed_data.consequence || '').includes('stop_lost')
+    && Number.isFinite(_crypticFrac)
+    && Math.abs(Number(res.parsed_data.nmd_escape_truncation_fraction) - _crypticFrac) < 1e-6
+    && !(Number(res.parsed_data.novel_stop_aa) > Number(res.parsed_data.protein_length))
+) {
+    truncFracVal = 0;
+}
 const _csqForTrunc = String(res.parsed_data.consequence || '');
-if (!res.parsed_data.cryptic_natural_stop_preserved && _pastNativeStop && !_absurdExtFrac
+if ((codingOwnsPrimary || !res.parsed_data.cryptic_natural_stop_preserved) && _pastNativeStop && !_absurdExtFrac
     && isTruncatingConsequence(res.parsed_data)) {
     const _stopLostThresh = String(res.parsed_data.consequence || '').indexOf('stop_lost') >= 0
         || !!res.parsed_data.stop_lost_extension;
@@ -1286,7 +1407,7 @@ if (!res.parsed_data.cryptic_natural_stop_preserved && _pastNativeStop && !_absu
     }
 } else if (
     !codingFsLock
-    && !res.parsed_data.cryptic_natural_stop_preserved
+    && (codingOwnsPrimary || !res.parsed_data.cryptic_natural_stop_preserved)
     && truncFracVal > 0
     && (_csqForTrunc === 'start_lost' || res.parsed_data.early_oof_exon_skip_next_met || res.parsed_data.met_reinitiation)
 ) {
@@ -1308,7 +1429,7 @@ if (!res.parsed_data.cryptic_natural_stop_preserved && _pastNativeStop && !_absu
             : 'Next in-frame Met is far enough that ≥10% of the N-terminus is skipped — severe start-loss.');
     const threshColor = isUnder10Start ? '#fcd34d' : '#fca5a5';
     truncThresholdPill = `<span class="data-pill" title="${esc(threshTip)}" style="border-color: ${threshColor}; color: ${threshColor}; background: rgba(239, 68, 68, 0.08);">N-terminal: <strong>${threshLbl}</strong> (${(truncFracVal * 100).toFixed(1)}%${metBit})</span>`;
-} else if (!res.parsed_data.cryptic_natural_stop_preserved && truncFracVal > 0 && isTruncatingConsequence(res.parsed_data)) {
+} else if ((codingOwnsPrimary || !res.parsed_data.cryptic_natural_stop_preserved) && truncFracVal > 0 && isTruncatingConsequence(res.parsed_data) && !codingPlainInframe) {
     const isUnder10Trunc = truncFracVal > 0 && truncFracVal <= TRUNC_SEVERE_THRESHOLD;
     const threshLbl = isUnder10Trunc ? '<10% rule' : '≥10% rule';
     const threshTip = isUnder10Trunc
@@ -1703,12 +1824,12 @@ const clingenLof = clingenHaploScoreInt(res.parsed_data.clingen_haplo_score) ===
 const clingenAbsent = !clingenHaploScorePresent(res.parsed_data.clingen_haplo_score);
 const storedMech = String(res.parsed_data.disease_mechanism || '').trim();
 let mech = clingenLof ? 'LOF' : (storedMech || 'Unknown');
-const spliceLofPrimary = !res.parsed_data.exonic_indel_frameshift_primary && !!(
+const spliceLofPrimary = !codingLofOwnsPrimaryProduct(res.parsed_data) && !!(
     res.parsed_data.splice_lof_mechanism_established
     || res.parsed_data.spliceai_exon_skip_spliceai_primary
 );
-const isMechanismTruncating = !res.parsed_data.cryptic_natural_stop_preserved && (
-    csq.includes('nonsense') || csq.includes('frameshift') || csq === 'start_lost' || res.parsed_data.is_splice_frameshift || res.parsed_data.splice_is_in_frame === false
+const isMechanismTruncating = (codingOwnsPrimary || !res.parsed_data.cryptic_natural_stop_preserved) && (
+    csq.includes('nonsense') || csq.includes('stop_gain') || csq.includes('frameshift') || csq === 'start_lost' || (!codingOwnsPrimary && (res.parsed_data.is_splice_frameshift || res.parsed_data.splice_is_in_frame === false))
 );
 if (isMechanismTruncating) {
     if ((mech === 'Unknown' || mech === 'GOF') && (clingenAbsent || mech === 'GOF')) {
@@ -2034,8 +2155,19 @@ if (res.parsed_data.junction_partial_exon_label) {
     junctionDelPill = `<div class="eval-allele-wide"><span class="data-pill" style="border-color: #38bdf8; background: rgba(56, 189, 248, 0.12); color: #7dd3fc; display: block; max-width: fit-content;">Primary mechanism: <strong>${esc(res.parsed_data.junction_partial_exon_label)}</strong>${jNote ? `<br><span style="font-size:11px;font-weight:normal;opacity:0.95;margin-top:4px;display:inline-block;line-height:1.5;">${esc(jNote)}</span>` : ''}</span></div>`;
 }
 let exonicFsPrimaryPill = '';
-if (res.parsed_data.exonic_indel_frameshift_primary && !res.parsed_data.junction_partial_exon_primary) {
-    exonicFsPrimaryPill = `<div class="eval-allele-wide"><span class="data-pill" style="border-color: #38bdf8; background: rgba(56, 189, 248, 0.12); color: #7dd3fc; display: block; max-width: fit-content;">Primary mechanism: <strong>exonic frameshift → PTC</strong><br><span style="font-size:11px;font-weight:normal;opacity:0.9;margin-top:4px;display:inline-block;line-height:1.5;">Splice-site overlap is secondary unless RNA confirms aberrant splicing as the dominant product.</span></span></div>`;
+if (codingLofOwnsPrimaryProduct(res.parsed_data) && !res.parsed_data.junction_partial_exon_primary) {
+    const _mechCsq = String(res.parsed_data.consequence || '').toLowerCase();
+    let _mechStrong = 'coding nonsense / stop-gain → PTC';
+    if (_mechCsq.includes('frameshift') || res.parsed_data.exonic_indel_frameshift_primary) {
+        _mechStrong = 'exonic frameshift → PTC';
+    } else if (_mechCsq.includes('inframe') || (res.parsed_data.inframe_coding_outcome && res.parsed_data.inframe_coding_outcome.kind)) {
+        _mechStrong = 'coding in-frame indel (splice secondary)';
+    } else if (_mechCsq.includes('stop_lost') || res.parsed_data.stop_lost_extension) {
+        _mechStrong = 'coding stop-lost → 3′ extension';
+    } else if (_mechCsq.includes('start_lost')) {
+        _mechStrong = 'coding start-lost → next-Met / residual ORF';
+    }
+    exonicFsPrimaryPill = `<div class="eval-allele-wide"><span class="data-pill" style="border-color: #38bdf8; background: rgba(56, 189, 248, 0.12); color: #7dd3fc; display: block; max-width: fit-content;">Primary mechanism: <strong>${_mechStrong}</strong><br><span style="font-size:11px;font-weight:normal;opacity:0.9;margin-top:4px;display:inline-block;line-height:1.5;">SpliceAI cryptic / exon-skip models are secondary unless RNA confirms otherwise.</span></span></div>`;
 }
 
 let clingenPill = buildClinGenPill(res.parsed_data);
@@ -2245,7 +2377,7 @@ ${spliceaiPill}
 ${pangolinPill}
   </div>
   <div class="eval-substack">
-${res.parsed_data.spliceai_narrative ? `<div style="padding: 10px 12px; background: rgba(56, 189, 248, 0.08); border-radius: 4px; font-size: 0.9em; color: #e0f2fe; line-height: 1.45;"><strong style="color:#7dd3fc;">SpliceAI summary:</strong> ${res.parsed_data.spliceai_narrative.replace(/</g, '&lt;')}</div>` : ''}
+${res.parsed_data.spliceai_narrative ? `<div style="padding: 10px 12px; background: rgba(56, 189, 248, 0.08); border-radius: 4px; font-size: 0.9em; color: #e0f2fe; line-height: 1.45;"><strong style="color:#7dd3fc;">${codingLofOwnsPrimaryProduct(res.parsed_data) ? 'Alternate SpliceAI note:' : 'SpliceAI summary:'}</strong> ${res.parsed_data.spliceai_narrative.replace(/</g, '&lt;')}</div>` : ''}
 ${((res.parsed_data.spliceai_junction_model_preferred || res.parsed_data.spliceai_competing_splice_isoforms) && res.parsed_data.splice_model_interpretation) ? `<div style="padding: 10px 12px; background: rgba(16, 185, 129, 0.08); border-radius: 4px; font-size: 0.88em; color: #d1fae5; line-height: 1.45;"><strong style="color:#6ee7b7;">Splice model:</strong> ${String(res.parsed_data.splice_model_interpretation).replace(/</g, '&lt;')}</div>` : ''}
 ${junctionInsertHtml}
 ${(res.parsed_data.nmd_junction_model_truncation_fraction != null && res.parsed_data.nmd_junction_model_truncation_fraction !== undefined && !res.parsed_data.splice_suppress_parallel_junction_ui) ? `<div style="padding: 8px 12px; background: rgba(59, 130, 246, 0.08); border-radius: 4px; font-size: 0.85em; color: #dbeafe; line-height: 1.4;"><strong style="color:#93c5fd;">Cryptic junction isoform</strong> (acceptor/donor gain product): &approx; <strong>${(100 * res.parsed_data.nmd_junction_model_truncation_fraction).toFixed(1)}%</strong> C-term lost${res.parsed_data.junction_model_hgvs_p ? ` — ${res.parsed_data.junction_model_hgvs_p}` : ''}. <span style="color:#94a3b8;">Parallel to whole-exon skip when SpliceAI shows competing gain vs loss.</span></div>` : ''}

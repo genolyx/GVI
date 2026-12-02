@@ -1,0 +1,19 @@
+---
+description: Blast radius for an index-allele engine fix
+alwaysApply: true
+---
+
+# Bug-fix blast radius
+
+Before closing an index-allele fix in the curation engine:
+
+1. Name the shared code path that changed.
+2. Unit-test the bug allele and a neighbor shape on that same path.
+3. Run or reason about the regression fixtures in `engine/tests/regression/fixtures` (DDX39B, NLRP3, AMT, NEB). The live runner needs `WORKBENCH_RUN_ENGINE_TESTS=1` and external APIs.
+4. Report what was checked and what was skipped.
+
+Do not call a one-allele regex global. Do not stop after pytest on only the new test file.
+
+Coding-plus-intron span deletions (CHD3 `c.4357_4358+2del`) already go through `junction_del.parse_junction_spanning_deletion`: the partial-exon product owns the frameshift, and splice stays a later product. Pure intron alleles stay splice-primary. Do not add a second HGVS normalizer for that shape.
+
+Literature failures already stay on the classify result (`engine/service/engine_bridge.py` sets `literature.status` to `error` and returns the analysis).

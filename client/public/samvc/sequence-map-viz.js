@@ -149,16 +149,20 @@
             const isVar = !isGap && (b.kind === 'variant' || (spans || []).some(function (sp) {
                 return sp.kind === 'variant' && i >= sp.start && i < sp.end;
             }));
+            const excised = !isGap && (b.kind === 'exon_deleted' || (spans || []).some(function (sp) {
+                return (sp.kind === 'exon_skip' || sp.kind === 'exon_deleted') && i >= sp.start && i < sp.end;
+            }));
             let st = AA_COLORS.exon;
             if (isGap) st = AA_COLORS.gap;
+            else if (excised) st = { bg: 'transparent', border: 'rgba(244,63,94,0.75)', color: '#fecdd3' };
             else if (isVar) st = AA_COLORS.variant;
             else if (b.kind === 'intron') st = AA_COLORS.intron;
             else if (b.kind === 'splice_ag') st = AA_COLORS.splice_ag;
             else if (b.kind === 'splice_gt') st = AA_COLORS.splice_gt;
             else if (b.kind === 'utr') st = AA_COLORS.utr;
             const under = (isVar || isGap || b.deleted) ? 'border-bottom:3px solid #ef4444;' : '';
-            const extra = isGap
-                ? 'opacity:0.95;background:repeating-linear-gradient(135deg,rgba(244,63,94,0.15),rgba(244,63,94,0.15) 3px,rgba(15,23,42,0.4) 3px,rgba(15,23,42,0.4) 6px);'
+            const extra = (isGap || excised)
+                ? 'opacity:0.95;background:repeating-linear-gradient(135deg,rgba(244,63,94,0.28),rgba(244,63,94,0.28) 3px,rgba(15,23,42,0.45) 3px,rgba(15,23,42,0.45) 6px);'
                 : '';
             parts.push('<span title="' + esc((b.hgvs || '') + ' · ' + b.nt) + '" style="display:inline-block;width:'
                 + CELL_W + 'px;text-align:center;box-sizing:border-box;padding:3px 0;margin:0;border-radius:2px;'
@@ -496,6 +500,12 @@
         const body = document.getElementById('smModalBody');
         const parts = [];
         parts.push(renderGeneStrip(payload.gene_strip));
+        if (payload.cryptic_splice_product) {
+            parts.push('<div style="margin-bottom:10px;padding:9px 12px;border-radius:8px;'
+                + 'background:rgba(251,191,36,0.12);border:1px solid rgba(251,191,36,0.5);color:#fde68a;'
+                + 'font-family:Outfit,sans-serif;font-size:0.78rem;font-weight:700;">'
+                + 'Cryptic splice product</div>');
+        }
         if (payload.note || payload.frame_note) {
             const banner = payload.note || payload.frame_note || '';
             const isJunction = payload.layout === 'intron_exon_junction' || payload.allele_kind === 'intronic_snv';
@@ -533,7 +543,8 @@
                 ['intron', 'Intron'],
                 ['splice_ag', 'Splice AG/GT'],
                 ['exon', 'Exon (CDS)'],
-                ['gap', 'Deletion (alt)'],
+                ['variant', 'Variant base'],
+                ['gap', 'Excised / deleted'],
                 ['utr', "3′ UTR"],
                 ['variant', 'Variant base'],
                 ['normal', 'Amino acid'],

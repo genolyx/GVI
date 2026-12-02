@@ -23,8 +23,8 @@ const SCRIPTS = [
   "/samvc/splice-viz.js?v=utr-donor-skip",
   "/samvc/junction-align-viz.js?v=junction-allele",
   "/samvc/copy-paste-builder.js?v=gain-math",
-  "/samvc/sequence-map-viz.js?v=sequence-map-fs-product",
-  "/samvc/classifier-parsed-panel.js?v=lof-trunc-pill",
+  "/samvc/sequence-map-viz.js?v=dna-junction-cryptic-tip",
+  "/samvc/classifier-parsed-panel.js?v=coding-lof-primary",
 ];
 
 let scriptsPromise: Promise<void> | null = null;

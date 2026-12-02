@@ -79,6 +79,7 @@ from vc_engine.truncation import (
     apply_stop_lost_extension,
     formalize_frameshift_ptc,
     formalize_nonsense_ptc,
+    coding_allele_owns_primary,
     relock_exonic_indel_frameshift_fields,
     parse_stop_lost_hgvs,
     is_marginal_loss,
@@ -9128,7 +9129,10 @@ def analyze_variant():
                         _resolve_ensembl_transcript_id(http_session, parsed_data)
                     apply_nmd_escape_from_coding_exons(parsed_data, _cds)
             # OOF whole-exon skip often ran before UniProt/CDS length was known.
-            if parsed_data.get("splice_is_in_frame") is False:
+            if (
+                parsed_data.get("splice_is_in_frame") is False
+                and not coding_allele_owns_primary(parsed_data)
+            ):
                 parsed_data["is_splice_frameshift"] = True
                 try:
                     _pl = int(parsed_data.get("protein_length") or 0)
@@ -9252,11 +9256,33 @@ def analyze_variant():
                         parsed_data, effective_gene, c_dot, csq, False, is_trunc
                     )
                 if parsed_data.get("splice_site_overlap_secondary"):
-                    note = (
-                        " Variant overlaps a splice acceptor/donor region; "
-                        "direct exonic frameshift → PTC is the primary LOF model "
-                        "(splice disruption is secondary unless RNA data show otherwise)."
-                    )
+                    csq_l = str(csq or "").lower()
+                    if "nonsense" in csq_l or "stop_gain" in csq_l:
+                        note = (
+                            " Coding nonsense / stop-gain → PTC is the primary LOF model; "
+                            "SpliceAI cryptic / exon-skip models are secondary unless RNA data show otherwise."
+                        )
+                    elif "inframe" in csq_l:
+                        note = (
+                            " Coding in-frame indel is the primary model; "
+                            "SpliceAI cryptic / exon-skip models are secondary unless RNA data show otherwise."
+                        )
+                    elif "stop_lost" in csq_l:
+                        note = (
+                            " Coding stop-lost → 3′ extension is the primary model; "
+                            "SpliceAI cryptic / exon-skip models are secondary unless RNA data show otherwise."
+                        )
+                    elif "start_lost" in csq_l:
+                        note = (
+                            " Coding start-lost → next-Met / residual ORF is the primary model; "
+                            "SpliceAI cryptic / exon-skip models are secondary unless RNA data show otherwise."
+                        )
+                    else:
+                        note = (
+                            " Variant overlaps a splice acceptor/donor region; "
+                            "direct exonic frameshift → PTC is the primary LOF model "
+                            "(splice disruption is secondary unless RNA data show otherwise)."
+                        )
                     if note.strip() not in part1:
                         part1 = part1.rstrip(".") + "." + note
                 sections.append(("The Variant", part1))
