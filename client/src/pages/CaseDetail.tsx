@@ -939,7 +939,7 @@ export default function CaseDetailPage() {
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
-              {item.files.map(file => (
+              {inputFilesInOrder(item.files).map(file => (
                 <div
                   key={file.id}
                   className="rounded-xl border border-border/70 px-4 py-3"
@@ -949,36 +949,34 @@ export default function CaseDetailPage() {
                       {file.fileName}
                     </p>
                     <span className="font-mono text-[9px] uppercase text-muted-foreground">
-                      {file.kind === "annotated_vcf" ? "Annotated VCF" : file.kind}
+                      {inputFileLabel(file.kind)}
                     </span>
                   </div>
                   <p className="mt-2 truncate font-mono text-[9px] text-muted-foreground">
                     SHA-256 {file.sha256}
                   </p>
-                  {file.kind === "annotated_vcf" ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="mt-3"
-                      onClick={() => {
-                        void utils.cases.downloadFile
-                          .fetch({
-                            organizationId: activeOrganizationId!,
-                            caseId: item.id,
-                            fileId: file.id,
-                          })
-                          .then(result => {
-                            window.open(result.url, "_blank", "noopener,noreferrer");
-                          })
-                          .catch(error => {
-                            toast.error(error instanceof Error ? error.message : "Download failed");
-                          });
-                      }}
-                    >
-                      Download
-                    </Button>
-                  ) : null}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="mt-3"
+                    onClick={() => {
+                      void utils.cases.downloadFile
+                        .fetch({
+                          organizationId: activeOrganizationId!,
+                          caseId: item.id,
+                          fileId: file.id,
+                        })
+                        .then(result => {
+                          window.open(result.url, "_blank", "noopener,noreferrer");
+                        })
+                        .catch(error => {
+                          toast.error(error instanceof Error ? error.message : "Download failed");
+                        });
+                    }}
+                  >
+                    Download
+                  </Button>
                 </div>
               ))}
             </CardContent>
@@ -987,6 +985,24 @@ export default function CaseDetailPage() {
       </section>
     </div>
   );
+}
+
+const INPUT_FILE_ORDER = ["vcf", "genotyped_vcf", "annotated_vcf"];
+
+function inputFileLabel(kind: string): string {
+  if (kind === "vcf") return "Original file";
+  if (kind === "genotyped_vcf") return "VCF";
+  if (kind === "annotated_vcf") return "Annotated VCF";
+  return kind;
+}
+
+function inputFilesInOrder<T extends { kind: string }>(files: T[]): T[] {
+  return [...files].sort((left, right) => {
+    const leftRank = INPUT_FILE_ORDER.indexOf(left.kind);
+    const rightRank = INPUT_FILE_ORDER.indexOf(right.kind);
+    return (leftRank === -1 ? INPUT_FILE_ORDER.length : leftRank) -
+      (rightRank === -1 ? INPUT_FILE_ORDER.length : rightRank);
+  });
 }
 
 function GeneListValue({ text }: { text: string }) {

@@ -133,6 +133,7 @@ export const caseFileKindEnum = pgEnum("case_file_kind", [
   "coverage",
   "assay_result",
   "annotated_vcf",
+  "genotyped_vcf",
   "other",
 ]);
 export const caseFileStatusEnum = pgEnum("case_file_status", [

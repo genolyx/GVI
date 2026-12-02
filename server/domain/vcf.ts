@@ -1,4 +1,29 @@
+import { createHash } from "node:crypto";
 import { annotationFromInfo, inspectVcfAnnotation } from "./vcfAnnotation";
+
+/** `variants.normalizedId` is varchar(255) and the re-ingest unique key. */
+export const NORMALIZED_ID_MAX = 255;
+
+/**
+ * Allele identity stored on `variants.normalizedId`.
+ *
+ * Short alleles keep `build:chrom:pos:ref:alt`. A long ref or alt is hashed
+ * so one oversized allele cannot reject the whole VCF insert. The hash covers
+ * the full readable id, and the text allele columns still store every base.
+ */
+export function variantNormalizedId(
+  referenceBuild: string,
+  chromosome: string,
+  position: number,
+  ref: string,
+  alt: string
+): string {
+  const readable = `${referenceBuild}:${chromosome}:${position}:${ref}:${alt}`;
+  if (readable.length <= NORMALIZED_ID_MAX) return readable;
+  const digest = createHash("sha256").update(readable).digest("hex");
+  const compact = `${referenceBuild}:${chromosome}:${position}:sha256:${digest}`;
+  return compact.length <= NORMALIZED_ID_MAX ? compact : `sha256:${digest}`;
+}
 
 type ParsedInfo = Record<string, string | true>;
 
@@ -48,6 +73,11 @@ function asNumber(value: string | true | undefined): number | null {
   if (typeof value !== "string") return null;
   const parsed = Number(value.split(",")[0]);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Symbolic alleles that are not a called base change. gVCF uses `<NON_REF>`. */
+function isUncalledAllele(alt: string): boolean {
+  return alt === "*" || alt === "<*>" || alt === "<NON_REF>";
 }
 
 function variantType(ref: string, alt: string): ParsedVariant["variantType"] {
@@ -101,10 +131,10 @@ export function parseVcf(
     const siteQuality = quality && quality !== "." ? Number(quality) : null;
 
     const alternateAlleles = altRaw.split(",");
-    const calledAlleles = alternateAlleles.filter(alt => alt !== "*" && alt !== "<*>");
+    const calledAlleles = alternateAlleles.filter(alt => !isUncalledAllele(alt));
     for (let altIndex = 0; altIndex < alternateAlleles.length; altIndex += 1) {
       const alt = alternateAlleles[altIndex];
-      if (alt === "*" || alt === "<*>") continue;
+      if (isUncalledAllele(alt)) continue;
       const alternateDepth = Number.isFinite(alleleDepths[altIndex + 1])
         ? alleleDepths[altIndex + 1]
         : null;
@@ -147,7 +177,7 @@ export function parseVcf(
       const populationAf = infoAf ?? functional?.populationAf ?? null;
       const genotypeQuality = Number(sampleMap.GQ);
       records.push({
-        normalizedId: `${referenceBuild}:${chromosome}:${position}:${ref}:${alt}`,
+        normalizedId: variantNormalizedId(referenceBuild, chromosome, position, ref, alt),
         referenceBuild,
         chromosome,
         position,

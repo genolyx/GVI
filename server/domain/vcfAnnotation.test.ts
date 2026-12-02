@@ -152,6 +152,15 @@ describe("VCF annotation detection", () => {
     });
   });
 
+  it("drops a gVCF NON_REF block and keeps a called allele beside it", () => {
+    const header = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+    const onlyBlock = parseVcf([header, "1\t100\t.\tA\t<NON_REF>\t.\t.\t."].join("\n"), "GRCh37");
+    const called = parseVcf([header, "1\t100\t.\tA\tG,<NON_REF>\t.\t.\t."].join("\n"), "GRCh37");
+    expect(onlyBlock).toHaveLength(0);
+    expect(called.map(row => row.alternateAllele)).toEqual(["G"]);
+    expect(called[0].normalizedId).toBe("GRCh37:1:100:A:G");
+  });
+
   it("drops the VCF star allele and keeps the annotated one", () => {
     const vcf = [
       "##fileformat=VCFv4.2",

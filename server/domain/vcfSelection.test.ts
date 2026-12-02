@@ -4,6 +4,7 @@ import {
   emptyVcfSelectionLog,
   filterTimelineSteps,
   hpoGenesToApply,
+  noGeneSymbolFailure,
   selectVcfRecords,
   type VcfFilterInput,
 } from "./vcfSelection";
@@ -155,6 +156,31 @@ describe("VCF frequency and HPO applicability", () => {
     expect(hpoGenesToApply(new Set(["TP53"]), 10, 10)).toBeNull();
     expect(hpoGenesToApply(new Set(["TP53"]), 10, 2)).toEqual(new Set(["TP53"]));
     expect(hpoGenesToApply(null, 10, 10)).toBeNull();
+  });
+
+  it("stops a run whose every record lacks a gene and lets a neighbor with one gene through", () => {
+    const blocked = noGeneSymbolFailure({
+      parsedCount: 25683,
+      recordsWithoutGene: 25683,
+      hpoGeneCount: 1937,
+    });
+    expect(blocked).toContain("no gene symbol");
+    expect(blocked).toContain("25,683");
+    expect(blocked).toContain("Analysis stopped");
+    expect(
+      noGeneSymbolFailure({
+        parsedCount: 25683,
+        recordsWithoutGene: 25682,
+        hpoGeneCount: 1937,
+      })
+    ).toBeNull();
+    expect(
+      noGeneSymbolFailure({
+        parsedCount: 25683,
+        recordsWithoutGene: 25683,
+        hpoGeneCount: null,
+      })
+    ).toBeNull();
   });
 });
 

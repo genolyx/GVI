@@ -119,6 +119,14 @@ export async function selectVcfRecords(
     }
   }
   const hpoGeneCount = genes?.size ?? null;
+  const blocked = noGeneSymbolFailure({
+    parsedCount: parsed.length,
+    recordsWithoutGene,
+    hpoGeneCount,
+  });
+  if (blocked) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: blocked });
+  }
   const hpoGenes = hpoGenesToApply(genes, parsed.length, recordsWithoutGene);
   const inheritance = await inheritanceByGene();
   const track = filters.track ?? "carrier";
@@ -237,6 +245,22 @@ export function hpoGenesToApply(
 ): ReadonlySet<string> | null {
   if (!genes || parsedCount === 0 || recordsWithoutGene === parsedCount) return null;
   return genes;
+}
+
+/**
+ * Stop the run when every record lacks a gene symbol.
+ * HPO, intron, and UTR filters read that symbol or HGVSc, so keeping the
+ * variants would present an unfiltered list as ready for review.
+ */
+export function noGeneSymbolFailure(input: {
+  parsedCount: number;
+  recordsWithoutGene: number;
+  hpoGeneCount: number | null;
+}): string | null {
+  if (input.parsedCount === 0 || !input.hpoGeneCount) return null;
+  if (input.recordsWithoutGene !== input.parsedCount) return null;
+  const count = input.parsedCount.toLocaleString("en-US");
+  return `This VCF has no gene symbol on any of the ${count} variant records, so HPO, intron, and UTR filters cannot run. Analysis stopped.`;
 }
 
 const DROP_ORDER: FilterReason[] = [

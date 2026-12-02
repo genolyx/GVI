@@ -2,6 +2,7 @@ import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { open, readFile, stat, type FileHandle } from "node:fs/promises";
 import type { Variant } from "../../../drizzle/schema";
+import { variantNormalizedId } from "../vcf";
 
 type FaiRecord = {
   name: string;
@@ -242,7 +243,7 @@ export async function normalizeIndelWithReference(
     position,
     reference: ref,
     alternate: alt,
-    normalizedId: `${variant.referenceBuild}:${chromosome}:${position}:${ref}:${alt}`,
+    normalizedId: variantNormalizedId(variant.referenceBuild, chromosome, position, ref, alt),
     shiftedBases: startingPosition - position,
     referenceProvenance: {
       fastaVersion: source.version,

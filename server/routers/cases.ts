@@ -44,6 +44,7 @@ import {
   type GermlinePanelContent,
 } from "../domain/germlinePanel";
 import { parseVcf } from "../domain/vcf";
+import { genotypeGvcf, isGvcf, variantVcfFileName } from "../domain/gvcf";
 import {
   annotatedVcfFileName,
   ensureAnnotatedVcf,
@@ -351,8 +352,99 @@ export async function ingestVcfForJob(params: {
           inArray(cases.status, ["queued", "running"])
         )
       );
+    let textForAnnotation = decoded;
+    let sourceName = vcfFile.fileName;
+    if (isGvcf(decoded)) {
+      let gvcfText = decoded;
+      let gvcfName = vcfFile.fileName;
+      if (vcfFile.kind !== "vcf") {
+        const [original] = await db
+          .select()
+          .from(caseFiles)
+          .where(
+            and(
+              eq(caseFiles.organizationId, organizationId),
+              eq(caseFiles.caseId, caseId),
+              eq(caseFiles.kind, "vcf")
+            )
+          )
+          .limit(1);
+        if (original) {
+          const originalUrl = await storageGetSignedUrl(original.storageKey);
+          const originalResponse = await fetch(originalUrl);
+          if (!originalResponse.ok) {
+            throw new Error(`VCF download failed (${originalResponse.status})`);
+          }
+          const originalRaw = Buffer.from(await originalResponse.arrayBuffer());
+          const originalDigest = createHash("sha256").update(originalRaw).digest("hex");
+          if (originalDigest !== original.sha256) throw new Error("VCF checksum mismatch");
+          gvcfText = original.fileName.endsWith(".gz")
+            ? gunzipSync(originalRaw).toString("utf8")
+            : originalRaw.toString("utf8");
+          gvcfName = original.fileName;
+        }
+      }
+      if (stoppedJobIds.has(jobId)) return;
+      await db.insert(analysisEvents).values({
+        organizationId,
+        jobId,
+        status: "running",
+        message: "Input is a gVCF. GenotypeGVCFs will write a variant VCF before annotation.",
+        progressPercent: 12,
+      });
+      const genotyped = await genotypeGvcf({
+        text: gvcfText,
+        referenceBuild,
+        shouldStop: () => stoppedJobIds.has(jobId),
+      });
+      if (stoppedJobIds.has(jobId)) return;
+      const variantName = variantVcfFileName(gvcfName);
+      const variantSha = createHash("sha256").update(genotyped.gzip).digest("hex");
+      const variantStored = await storagePut(
+        `organizations/${organizationId}/cases/${caseId}/files/${variantName}`,
+        genotyped.gzip,
+        "application/gzip"
+      );
+      const [variantJob] = await db
+        .select({ createdBy: analysisJobs.createdBy })
+        .from(analysisJobs)
+        .where(and(eq(analysisJobs.id, jobId), eq(analysisJobs.organizationId, organizationId)))
+        .limit(1);
+      if (!variantJob) throw new Error("Analysis job disappeared before the variant VCF was saved");
+      await db
+        .delete(caseFiles)
+        .where(
+          and(
+            eq(caseFiles.organizationId, organizationId),
+            eq(caseFiles.caseId, caseId),
+            eq(caseFiles.kind, "genotyped_vcf")
+          )
+        );
+      await db.insert(caseFiles).values({
+        organizationId,
+        caseId,
+        kind: "genotyped_vcf",
+        fileName: variantName,
+        storageKey: variantStored.key,
+        storageUrl: variantStored.url,
+        mimeType: "application/gzip",
+        byteSize: genotyped.gzip.length,
+        sha256: variantSha,
+        status: "verified",
+        uploadedBy: variantJob.createdBy,
+      });
+      await db.insert(analysisEvents).values({
+        organizationId,
+        jobId,
+        status: "running",
+        message: `Variant VCF saved: ${variantName}`,
+        progressPercent: 20,
+      });
+      textForAnnotation = genotyped.text;
+      sourceName = gvcfName;
+    }
     const annotated = await ensureAnnotatedVcf({
-      text: decoded,
+      text: textForAnnotation,
       referenceBuild,
       shouldStop: () => stoppedJobIds.has(jobId),
       onEvent: async (message, progress) => {
@@ -379,7 +471,7 @@ export async function ingestVcfForJob(params: {
     if (stoppedJobIds.has(jobId)) return;
     const text = annotated.text;
     if (annotated.gzip) {
-      const fileName = annotatedVcfFileName(vcfFile.fileName);
+      const fileName = annotatedVcfFileName(sourceName);
       const sha256 = createHash("sha256").update(annotated.gzip).digest("hex");
       const stored = await storagePut(
         `organizations/${organizationId}/cases/${caseId}/files/${fileName}`,
@@ -756,6 +848,15 @@ export const casesRouter = router({
           patientAlias: cases.patientAlias,
           purpose: cases.purpose,
           inputType: cases.inputType,
+          sourceFileName: sql<string | null>`(
+            select ${caseFiles.fileName}
+            from ${caseFiles}
+            where ${caseFiles.organizationId} = ${cases.organizationId}
+              and ${caseFiles.caseId} = ${cases.id}
+              and ${caseFiles.kind} = 'vcf'
+            order by ${caseFiles.id}
+            limit 1
+          )`,
           referenceBuild: cases.referenceBuild,
           panelName: cases.panelName,
           status: cases.status,
