@@ -9,10 +9,36 @@ import { VcfAnnotationFailure } from "./vepAnnotate";
 
 const GATK = process.env.GATK_BIN || "/opt/gatk/current/gatk";
 
-/** True when the file is a GATK gVCF rather than a variant VCF. */
+/**
+ * True when every variant record carries a `<NON_REF>` allele.
+ * A GenotypeGVCFs variant VCF often keeps `##ALT=<ID=NON_REF>` in the header
+ * after the allele itself is gone. That header is not a gVCF.
+ */
 export function isGvcf(text: string): boolean {
-  const sample = text.slice(0, 2_000_000);
-  return sample.includes("ID=NON_REF") || sample.includes("<NON_REF>");
+  let sawAllele = false;
+  let start = 0;
+  while (start < text.length) {
+    const end = text.indexOf("\n", start);
+    const lineEnd = end === -1 ? text.length : end;
+    const line = text.slice(start, lineEnd).replace(/\r$/, "");
+    start = end === -1 ? text.length : end + 1;
+    if (!line || line.startsWith("#")) continue;
+    if (!altField(line).includes("<NON_REF>")) return false;
+    sawAllele = true;
+  }
+  return sawAllele;
+}
+
+function altField(line: string): string {
+  let tabs = 0;
+  let altStart = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line.charCodeAt(i) !== 9) continue;
+    tabs += 1;
+    if (tabs === 4) altStart = i + 1;
+    else if (tabs === 5) return line.slice(altStart, i);
+  }
+  return tabs >= 4 ? line.slice(altStart) : "";
 }
 
 /** Variant VCF written from an uploaded gVCF. `sample.g.vcf` becomes `sample.vcf.gz`. */

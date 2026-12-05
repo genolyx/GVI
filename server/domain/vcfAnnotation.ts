@@ -23,12 +23,22 @@ const SNPEFF_GENE = ["Gene_Name", "Gene"] as const;
 const SNPEFF_REQUIRED = ["Annotation", "Annotation_Impact"] as const;
 
 function formatFields(headerLine: string): string[] {
-  const marker = headerLine.toLowerCase().indexOf("format:");
-  if (marker < 0) return [];
-  let tail = headerLine.slice(marker + "format:".length).trim();
-  if (tail.startsWith('"')) tail = tail.slice(1);
-  const end = tail.indexOf('"');
-  if (end >= 0) tail = tail.slice(0, end);
+  const lower = headerLine.toLowerCase();
+  const markers = ["format:", "functional annotations:"];
+  let at = -1;
+  let length = 0;
+  for (const marker of markers) {
+    const found = lower.indexOf(marker);
+    if (found >= 0 && (at < 0 || found < at)) {
+      at = found;
+      length = marker.length;
+    }
+  }
+  if (at < 0) return [];
+  let tail = headerLine.slice(at + length).trim();
+  if (tail.startsWith("'") || tail.startsWith('"')) tail = tail.slice(1);
+  const quote = tail.search(/['"]/);
+  if (quote >= 0) tail = tail.slice(0, quote);
   return tail
     .split("|")
     .map(field => field.trim())

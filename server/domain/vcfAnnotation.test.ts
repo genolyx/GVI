@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseVcf } from "./vcf";
-import { inspectVcfAnnotation } from "./vcfAnnotation";
+import { annotationFromInfo, inspectVcfAnnotation } from "./vcfAnnotation";
 import {
   annotatedVcfFileName,
   buildAnnotationCommand,
@@ -45,6 +45,26 @@ describe("VCF annotation detection", () => {
     const header =
       '##INFO=<ID=ANN,Number=.,Type=String,Description="Functional annotations. Format: Allele|Annotation|Annotation_Impact|Gene_Name|Feature_ID|HGVS.c|HGVS.p">';
     expect(inspectVcfAnnotation(header).action).toBe("skip");
+  });
+
+  it("reads the snpEff 5.2 header, which quotes the field list after Functional annotations", () => {
+    const header =
+      "##INFO=<ID=ANN,Number=.,Type=String,Description=\"Functional annotations: 'Allele | Annotation | Annotation_Impact | Gene_Name | Gene_ID | Feature_Type | Feature_ID | Transcript_BioType | Rank | HGVS.c | HGVS.p | cDNA.pos / cDNA.length | CDS.pos / CDS.length | AA.pos / AA.length | Distance | ERRORS / WARNINGS / INFO' \">";
+    const decision = inspectVcfAnnotation(header);
+    expect(decision.action).toBe("skip");
+    if (decision.action !== "skip") return;
+    expect(decision.source).toBe("snpeff");
+    expect(decision.fields).toEqual(
+      expect.arrayContaining(["Allele", "Annotation", "Annotation_Impact", "Gene_Name", "HGVS.c"])
+    );
+    const ann =
+      "G|upstream_gene_variant|MODIFIER|TRNF|TRNF|transcript|unassigned_transcript_4623|protein_coding||c.-504A>G|||||504|WARNING_TRANSCRIPT_INCOMPLETE";
+    expect(annotationFromInfo("snpeff", decision.fields, ann, "A", "G")).toMatchObject({
+      gene: "TRNF",
+      consequence: "upstream_gene_variant",
+      impact: "MODIFIER",
+      hgvsC: "c.-504A>G",
+    });
   });
 
   it("reads gene, consequence, and the higher gnomAD frequency from CSQ", () => {

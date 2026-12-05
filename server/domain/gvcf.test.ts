@@ -31,6 +31,24 @@ describe("gVCF detection", () => {
     expect(isGvcf(vcf)).toBe(false);
   });
 
+  it("leaves a GenotypeGVCFs variant VCF alone when only the header still declares NON_REF", () => {
+    const vcf = [
+      "##fileformat=VCFv4.2",
+      '##ALT=<ID=NON_REF,Description="Represents any possible alternative allele not already represented at this location by REF and ALT">',
+      "##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Minimum DP observed within the GVCF block\">",
+      "##source=GenotypeGVCFs",
+      "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+      "MT\t73\t.\tA\tG\t102512\tPASS\t.",
+      "MT\t150\t.\tC\tT\t.\tPASS\t.",
+    ].join("\n");
+    expect(isGvcf(vcf)).toBe(false);
+  });
+
+  it("rejects a gVCF that later drops the NON_REF allele", () => {
+    const mixed = [GVCF, "MT\t150\t.\tC\tT\t.\tPASS\t."].join("\n");
+    expect(isGvcf(mixed)).toBe(false);
+  });
+
   it("repairs a spreadsheet export and renames contigs to the reference", () => {
     const excel = [
       "##fileformat=VCFv4.2\t\t\t",
