@@ -25,6 +25,7 @@ from typing import Any, Optional
 from .adapter import to_curation_document
 from .api_client import ClaimedRun, EngineApiClient, EngineApiError
 from .config import WorkerSettings
+from .hgmd_reference import resolve_hgmd_path, hgmd_identity
 from .engine_bridge import EngineAnalysisError, is_ready, load_engine, load_error
 
 _shutdown = threading.Event()
@@ -112,7 +113,7 @@ def _process(client: EngineApiClient, settings: WorkerSettings, run: ClaimedRun)
     with _Heartbeat(client, run.run_id, settings.heartbeat_interval_seconds):
         try:
             client.report_event(
-                run.run_id, status="running", message="Engine analysis started.", progress=5
+                run.run_id, status="running", message=f"Engine analysis started. GXDB reference: {os.path.basename(settings.hgmd_path) if settings.hgmd_enabled else 'disabled'}.", progress=5
             )
             raw, duration_ms = analyze_run(run, settings)
 
@@ -215,6 +216,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     del argv
     settings = WorkerSettings.from_env()
     settings.apply_engine_env()
+    mounted_hgmd = hgmd_identity(settings.hgmd_path or os.environ.get("VC_HGMD_PATH", "")) if settings.hgmd_enabled else None
+
+    print(f"[worker] GXDB reference: {settings.hgmd_path if settings.hgmd_enabled else 'disabled'}", flush=True)
 
     _install_signal_handlers()
     probe_server = _start_probe_server(settings.health_port)
@@ -289,6 +293,18 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     idle_logged = False
     while not _shutdown.is_set():
+        if settings.hgmd_enabled:
+            try:
+                desired = hgmd_identity(resolve_hgmd_path(settings.data_root))
+            except (OSError, ValueError) as exc:
+                print(f"[worker] GXDB reference unavailable: {exc}; not claiming another variant", flush=True)
+                _shutdown.wait(settings.poll_interval_seconds)
+                continue
+            if desired != mounted_hgmd:
+                print("[worker] GXDB version changed; current variant complete, restarting reference load", flush=True)
+                probe_server.shutdown()
+                probe_server.server_close()
+                os.execv(sys.executable, [sys.executable, "-m", "engine.service.worker"])
         try:
             run = client.claim()
         except EngineApiError as exc:

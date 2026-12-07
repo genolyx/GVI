@@ -1,4 +1,5 @@
 import { createReadStream } from "node:fs";
+import { inspectHgmdReference, saveHgmdSelection, type HgmdSelection } from "./hgmdReference";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -18,8 +19,8 @@ export type GnomadMode = "local" | "myvariant" | "v3.1.2" | "v4.1";
 export type GnomadSelection = "myvariant" | "v3.1.2" | "v4.1";
 export type ClinvarMode = "local" | "ncbi";
 
-export type ReferenceLocalOption = {
-  value: GnomadSelection;
+export type ReferenceLocalOption<T extends string = GnomadSelection | HgmdSelection> = {
+  value: T;
   label: string;
   ready: boolean;
   location: string;
@@ -34,7 +35,8 @@ export type ReferenceSource = {
   version: string;
   detail: string;
   location: string;
-  choice?: GnomadMode | ClinvarMode | GnomadSelection;
+  referenceBuild?: "GRCh37" | "GRCh38";
+  choice?: GnomadMode | ClinvarMode | GnomadSelection | HgmdSelection;
   localReady?: boolean;
   localVersion?: string | null;
   localOptions?: ReferenceLocalOption[];
@@ -83,7 +85,7 @@ export function parseHgmdRelease(filePath: string): string | null {
 }
 
 export function parseGnomadRelease(name: string): string | null {
-  const match = name.match(/\.v(\d+(?:\.\d+)*)/i);
+  const match = name.match(/\.[vr](\d+(?:\.\d+)*)/i);
   return match ? `v${match[1]}` : null;
 }
 
@@ -112,8 +114,8 @@ export function gnomadReleaseDirectories(
   const root = v3Dir.replace(/\/+$/, "");
   const v4 = root ? path.join(path.dirname(root), "gnomad4") : "";
   return [
-    { release: "v3.1.2", label: "v3.1.2", dir: root },
-    { release: "v4.1", label: "v4.1", dir: v4 },
+    { release: "v3.1.2", label: "GRCh38 · v3.1.2", dir: root },
+    { release: "v4.1", label: "GRCh38 · v4.1", dir: v4 },
   ];
 }
 
@@ -427,13 +429,14 @@ async function gnomadSource(
   const catalogs = gnomadReleaseDirectories(v3Dir);
   const base = {
     id: "gnomad",
-    name: "gnomAD",
+    name: "gnomAD · GRCh38",
+    referenceBuild: "GRCh38" as const,
     track: "tool" as const,
     purpose: "Engine allele frequency (BA1, BS1, PM2)",
     remoteChoice: "myvariant" as const,
     remoteLabel: "MyVariant",
   };
-  const options: ReferenceLocalOption[] = [];
+  const options: ReferenceLocalOption<GnomadSelection>[] = [];
   const installed = new Map<
     GnomadSelection,
     {
@@ -448,7 +451,7 @@ async function gnomadSource(
     const useFile = catalog.release === "v3.1.2" ? singleFile : "";
     const info = await indexedRelease(useFile ? "" : catalog.dir, useFile);
     const location = useFile || catalog.dir;
-    const label = info.version ?? catalog.label;
+    const label = `GRCh38 · ${info.version ?? catalog.release}`;
     options.push({
       value: catalog.release,
       label,
@@ -488,7 +491,7 @@ async function gnomadSource(
   return {
     ...base,
     status: selected?.ready ? "ready" : "missing",
-    version: selected?.version ?? selected?.location ?? "not installed",
+    version: selected?.version ?? "not installed",
     detail: selected?.ready
       ? `${selectedDetail} The engine reads INFO AF from these files.`
       : selectedDetail,
@@ -498,6 +501,39 @@ async function gnomadSource(
     localVersion: selected?.version ?? null,
     localOptions: options,
   };
+}
+
+export function gnomadGrch37Directory(v3Dir: string): string {
+  return v3Dir ? path.join(path.dirname(v3Dir.replace(/\/+$/, "")), "gnomad37") : "";
+}
+
+async function gnomadGrch37Source(env: EnvMap): Promise<ReferenceSource> {
+  const location = expandHome((env.VC_GNOMAD_GRCH37_DIR ?? "").trim()) ||
+    gnomadGrch37Directory(expandHome((env.VC_GNOMAD_DIR ?? "").trim()));
+  const base = { id: "gnomad-grch37", name: "gnomAD · GRCh37", referenceBuild: "GRCh37" as const,
+    track: "tool" as const, purpose: "GRCh37 VCF population-frequency lookup", location };
+  let manifest: { files?: { name: string; size: string }[] } | null = null;
+  let complete = false;
+  try {
+    const marker = JSON.parse(await readFile(path.join(location, "INSTALLATION_COMPLETE.json"), "utf8"));
+    complete = marker.assembly === "GRCh37" && marker.version === "2.1.1" && marker.verifiedObjects === 94;
+  } catch { /* Not yet fully verified. */ }
+  try { manifest = JSON.parse(await readFile(path.join(location, "download-manifest.json"), "utf8")); } catch { /* No download started. */ }
+  const info = await indexedRelease(location, "");
+  if (complete && info.count === 47) {
+    return { ...base, status: "ready", version: "v2.1.1", detail: `${info.countLabel} indexed site VCFs. Size, MD5 and assembly verified. Selected automatically for GRCh37 input.` };
+  }
+  if (manifest?.files?.length) {
+    let received = 0;
+    let total = 0;
+    for (const file of manifest.files) {
+      total += Number(file.size);
+      const local = await fileInfo(path.join(location, path.basename(file.name)));
+      received += local.bytes;
+    }
+    return { ...base, status: "downloading", version: "v2.1.1", detail: `${formatBytes(received)} / ${formatBytes(total)} downloaded (${total ? Math.min(100, Math.floor(received / total * 100)) : 0}%). Awaiting complete download and validation.` };
+  }
+  return { ...base, status: "missing", version: "v2.1.1", detail: "GRCh37 reference is not installed." };
 }
 
 async function decorateClinvar(
@@ -594,6 +630,13 @@ export async function setGnomadSource(mode: GnomadSelection): Promise<void> {
   await writeFile(gnomadModePath(dataRoot), `${mode}\n`, "utf8");
 }
 
+export async function setHgmdSource(version: HgmdSelection): Promise<void> {
+  const env = await loadEnv();
+  const dataRoot = expandHome((env.VC_DATA_ROOT ?? "").trim() || path.join(os.homedir(), "gvi-data"));
+  const chosen = await saveHgmdSelection(env, dataRoot, version);
+  console.info(`[reference] GXDB selected: ${chosen.version}`);
+}
+
 export async function inspectReferenceData(): Promise<ReferenceDataStatus> {
   const env = await loadEnv();
   const dataRoot = expandHome(
@@ -642,36 +685,20 @@ export async function inspectReferenceData(): Promise<ReferenceDataStatus> {
     env
   );
 
-  const hgmdFile = await localFileSource(
-    {
-      id: "hgmd",
-      name: "HGMD Professional",
-      track: "G",
-      purpose: "Engine spreadsheet mount",
-      relativePath: "reference/hgmd/HGMD_2025_V4_hg38.xltx",
-      envKey: "VC_HGMD_PATH",
-      versionFrom: "hgmd",
-    },
-    dataRoot,
-    env
-  );
-  const hgmd: ReferenceSource = !hgmdEnabled
-    ? {
-        ...hgmdFile,
-        status: "license",
-        version: "disabled",
-        detail:
-          "ENGINE_HGMD_ENABLED=false. The commercial file is not mounted.",
-      }
-    : hgmdFile.status === "ready"
-      ? hgmdFile
-      : {
-          ...hgmdFile,
-          status: "license",
-          version: "not installed",
-          detail:
-            "QIAGEN license file is required. There is no public download.",
-        };
+  const catalog = await inspectHgmdReference(env, dataRoot);
+  const hgmd: ReferenceSource = {
+    id: "hgmd", name: "GXDB", track: "G", referenceBuild: "GRCh38",
+    purpose: "Variant classification reference",
+    location: catalog.location,
+    status: !hgmdEnabled ? "license" : catalog.ready ? "ready" : "missing",
+    version: !hgmdEnabled ? "disabled" : catalog.selected ?? parseHgmdRelease(catalog.location) ?? "not installed",
+    detail: !hgmdEnabled ? "GXDB is disabled in the server configuration." : catalog.ready
+      ? "Current variants finish with their loaded version. Classifiers reload the selected version before taking another variant."
+      : "The selected reference file is not installed.",
+    choice: catalog.selected ?? undefined,
+    localReady: catalog.options.some(o => o.ready),
+    localOptions: catalog.options,
+  };
 
   const chain = await localFileSource(
     {
@@ -690,6 +717,7 @@ export async function inspectReferenceData(): Promise<ReferenceDataStatus> {
     clinvarChoice,
     clingen,
     hgmd,
+    await gnomadGrch37Source(env),
     await gnomadSource(env, dataRoot),
     {
       id: "omim",

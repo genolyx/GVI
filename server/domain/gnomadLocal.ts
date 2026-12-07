@@ -5,12 +5,13 @@ import path from "node:path";
 import { promisify } from "node:util";
 import {
   gnomadModePath,
+  gnomadGrch37Directory,
   gnomadReleaseDirectories,
   parseGnomadMode,
 } from "./referenceData";
 
 const execFileAsync = promisify(execFile);
-const CHR_IN_NAME = /(?:^|[._])chr([0-9]+|[xyxm])(?:[._]|$)/i;
+const CHR_IN_NAME = /(?:^|[._])chr([0-9]+|[xyxm])(?:[._]|$)|\.sites\.([0-9]+|[xyxm])\./i;
 
 export type GnomadSite = {
   chromosome: string;
@@ -47,15 +48,15 @@ export function pickChromosomeFile(files: string[], chromosome: string): string 
   if (!token) return null;
   const matches = files.filter(file => {
     const found = path.basename(file).match(CHR_IN_NAME);
-    return found?.[1]?.toLowerCase() === token;
+    return (found?.[1] ?? found?.[2])?.toLowerCase() === token;
   });
   if (matches.length) return matches.sort()[0] ?? null;
-  return files.length === 1 ? files[0] ?? null : null;
+  return files.length === 1 && !path.basename(files[0]!).match(CHR_IN_NAME) ? files[0] ?? null : null;
 }
 
 /** bcftools query lines: chrom, pos, ref, alt, AF. ALT and AF may be comma-separated. */
-export function parseAlleleFrequencyLines(text: string): Map<string, number> {
-  const found = new Map<string, number>();
+export function parseAlleleFrequencyLines(text: string): Map<string, number | null> {
+  const found = new Map<string, number | null>();
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     const [chrom, posText, ref, alt, afText] = line.split("\t");
@@ -64,8 +65,9 @@ export function parseAlleleFrequencyLines(text: string): Map<string, number> {
     const alts = alt.split(",");
     const frequencies = (afText ?? "").split(",");
     for (let index = 0; index < alts.length; index += 1) {
-      const frequency = Number(frequencies[index] ?? "");
-      if (!Number.isFinite(frequency)) continue;
+      const value = frequencies[index]?.trim();
+      const parsed = value && value !== "." ? Number(value) : NaN;
+      const frequency = Number.isFinite(parsed) && parsed >= 0 && parsed <= 1 ? parsed : null;
       found.set(
         gnomadSiteKey({
           chromosome: chrom,
@@ -86,7 +88,17 @@ function expandHome(value: string): string {
   return value;
 }
 
-async function selectedReleaseDirectory(): Promise<string | null> {
+async function selectedReleaseDirectory(referenceBuild: "GRCh37" | "GRCh38"): Promise<string | null> {
+  if (referenceBuild === "GRCh37") {
+    const v3 = expandHome((process.env.VC_GNOMAD_DIR ?? "").trim());
+    const dir = expandHome((process.env.VC_GNOMAD_GRCH37_DIR ?? "").trim()) || gnomadGrch37Directory(v3);
+    if (!dir) return null;
+    try {
+      const marker = JSON.parse(await readFile(path.join(dir, "INSTALLATION_COMPLETE.json"), "utf8"));
+      if (marker.assembly !== "GRCh37" || marker.version !== "2.1.1" || marker.verifiedObjects !== 94) return null;
+    } catch { return null; }
+    return dir;
+  }
   const dataRoot =
     (process.env.VC_DATA_ROOT ?? "").trim() || path.join(os.homedir(), "gvi-data");
   let mode = null;
@@ -141,12 +153,12 @@ async function cohortFiles(directory: string, cohort: "genomes" | "exomes"): Pro
     .sort();
 }
 
-function regionBody(file: string, sites: GnomadSite[], bed: boolean): string {
+function regionBody(file: string, sites: GnomadSite[], bed: boolean, contigs?: ReadonlySet<string>): string {
   const contigPrefix = /(?:^|[._])chr/i.test(path.basename(file));
   return sites
     .map(site => {
       const chrom = bareChromosome(site.chromosome);
-      const name = contigPrefix ? `chr${chrom}` : chrom;
+      const name = contigs?.has(chrom) ? chrom : contigs?.has(`chr${chrom}`) ? `chr${chrom}` : contigPrefix ? `chr${chrom}` : chrom;
       const start = bed ? Math.max(0, site.position - 1) : site.position;
       return `${name}\t${start}\t${site.position}`;
     })
@@ -157,11 +169,14 @@ function regionBody(file: string, sites: GnomadSite[], bed: boolean): string {
 async function queryFile(
   file: string,
   sites: GnomadSite[]
-): Promise<Map<string, number> | null> {
+): Promise<Map<string, number | null> | null> {
   const directory = await mkdtemp(path.join(os.tmpdir(), "gvi-gnomad-"));
   const regions = path.join(directory, "regions.txt");
   try {
-    await writeFile(regions, `${regionBody(file, sites, false)}\n`);
+    const { stdout: contigText } = await execFileAsync("tabix", ["-l", file], { timeout: 60_000, maxBuffer: 1024 * 1024 });
+    const contigs = new Set(contigText.trim().split(/\r?\n/));
+    if (sites.some(site => !contigs.has(bareChromosome(site.chromosome)) && !contigs.has(`chr${bareChromosome(site.chromosome)}`))) return null;
+    await writeFile(regions, `${regionBody(file, sites, false, contigs)}\n`);
     const { stdout } = await execFileAsync(
       "bcftools",
       ["query", "-R", regions, "-f", "%CHROM\t%POS\t%REF\t%ALT\t%INFO/AF\n", file],
@@ -179,11 +194,14 @@ async function queryFile(
 async function queryIndexFile(
   file: string,
   sites: GnomadSite[]
-): Promise<Map<string, number> | null> {
+): Promise<Map<string, number | null> | null> {
   const directory = await mkdtemp(path.join(os.tmpdir(), "gvi-gnomad-"));
   const regions = path.join(directory, "regions.bed");
   try {
-    await writeFile(regions, `${regionBody(file, sites, true)}\n`);
+    const { stdout: contigText } = await execFileAsync("tabix", ["-l", file], { timeout: 60_000, maxBuffer: 1024 * 1024 });
+    const contigs = new Set(contigText.trim().split(/\r?\n/));
+    if (sites.some(site => !contigs.has(bareChromosome(site.chromosome)) && !contigs.has(`chr${bareChromosome(site.chromosome)}`))) return null;
+    await writeFile(regions, `${regionBody(file, sites, true, contigs)}\n`);
     const { stdout } = await execFileAsync("tabix", ["-R", regions, file], {
       timeout: 60_000,
       maxBuffer: 64 * 1024 * 1024,
@@ -197,16 +215,17 @@ async function queryIndexFile(
 }
 
 /**
- * Allele frequency from the same local gnomAD release the classifier reads.
- * A returned number of 0 means the site was queried and the allele is absent.
- * A missing key means that chromosome could not be read. `null` means local
- * gnomAD is not the selected source.
+ * Population frequency from a local catalog matching the input assembly.
+ * Zero means an explicit AF=0 or an allele absent from successfully read cohorts.
+ * Missing keys remain unknown (unreadable chromosome/cohort or explicit missing AF).
+ * A null result means no verified compatible local catalog is available.
  */
 export async function lookupLocalGnomad(
-  sites: GnomadSite[]
+  sites: GnomadSite[],
+  referenceBuild: "GRCh37" | "GRCh38" = "GRCh38"
 ): Promise<Map<string, number> | null> {
   if (!sites.length) return new Map();
-  const directory = await selectedReleaseDirectory();
+  const directory = await selectedReleaseDirectory(referenceBuild);
   if (!directory) return null;
   const [genomes, exomes, genomeIndex, exomeIndex] = await Promise.all([
     cohortFiles(directory, "genomes"),
@@ -224,10 +243,11 @@ export async function lookupLocalGnomad(
     byChrom.set(chrom, group);
   }
 
-  const genomeHits = new Map<string, number>();
-  const exomeHits = new Map<string, number>();
+  const genomeHits = new Map<string, number | null>();
+  const exomeHits = new Map<string, number | null>();
   const genomesRead = new Set<string>();
   const exomesRead = new Set<string>();
+  const failedChromosomes = new Set<string>();
 
   await Promise.all(
     Array.from(byChrom.entries()).map(async ([chrom, group]) => {
@@ -243,6 +263,7 @@ export async function lookupLocalGnomad(
           ? (exomeIndexFile ? queryIndexFile : queryFile)(exomeFile, group)
           : Promise.resolve(null),
       ]);
+      if ((genomeFile && !genomeResult) || (exomeFile && !exomeResult)) failedChromosomes.add(chrom);
       if (genomeResult) {
         genomesRead.add(chrom);
         for (const [key, frequency] of genomeResult) genomeHits.set(key, frequency);
@@ -263,7 +284,9 @@ export async function lookupLocalGnomad(
       exomesRead.has(chrom) ? (exomeHits.get(key) ?? null) : null,
       genomesRead.has(chrom) ? (genomeHits.get(key) ?? null) : null
     );
-    frequencies.set(key, chosen ?? 0);
+    if (chosen !== null) frequencies.set(key, chosen);
+    else if (!failedChromosomes.has(chrom) && !exomeHits.has(key) && !genomeHits.has(key)) frequencies.set(key, 0);
+    // An existing record with missing AF, or an unreadable cohort, stays unknown.
   }
   return frequencies;
 }

@@ -30,13 +30,14 @@ describe("reference data labels", () => {
 
   it("places gnomAD v4 beside the v3 directory", () => {
     expect(gnomadReleaseDirectories("/data/reference/annotation/gnomad")).toEqual([
-      { release: "v3.1.2", label: "v3.1.2", dir: "/data/reference/annotation/gnomad" },
-      { release: "v4.1", label: "v4.1", dir: "/data/reference/annotation/gnomad4" },
+      { release: "v3.1.2", label: "GRCh38 · v3.1.2", dir: "/data/reference/annotation/gnomad" },
+      { release: "v4.1", label: "GRCh38 · v4.1", dir: "/data/reference/annotation/gnomad4" },
     ]);
   });
 
   it("reads the gnomAD release from the filename", () => {
     expect(parseGnomadRelease("gnomad.genomes.v3.1.2.sites.chr22.vcf.bgz")).toBe("v3.1.2");
+    expect(parseGnomadRelease("gnomad.exomes.r2.1.1.sites.1.vcf.bgz")).toBe("v2.1.1");
     expect(parseGnomadRelease("notes.vcf.gz")).toBeNull();
   });
 

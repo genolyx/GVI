@@ -225,6 +225,29 @@ describe("local gnomAD fallback", () => {
     expect(selection.notes[0]).toContain("local gnomAD file");
   });
 
+  it("routes GRCh37 missing frequencies to the GRCh37 lookup and filters them", async () => {
+    let requestedBuild: string | undefined;
+    const selection = await selectVcfRecords(
+      [header, "1\t100\t.\tA\tG\t50\tPASS\tAF=0.5"].join("\n"),
+      "GRCh37", openFilters, null,
+      async (_sites, build) => { requestedBuild = build; return new Map([["1:100:A:G", 0.2]]); },
+      new Set(), null
+    );
+    expect(requestedBuild).toBe("GRCh37");
+    expect(selection.gnomadFilled).toBe(true);
+    expect(selection.filtered.dropped.af).toBe(1);
+    expect(selection.filtered.kept).toHaveLength(0);
+  });
+
+  it("preserves unknown frequency when no compatible reference can be read", async () => {
+    const selection = await selectVcfRecords(
+      [header, "1\t100\t.\tA\tG\t50\tPASS\tAF=0.5"].join("\n"),
+      "GRCh37", openFilters, null, async () => null, new Set(), null
+    );
+    expect(selection.gnomadFilled).toBe(false);
+    expect(selection.filtered.kept[0]?.populationAf).toBeNull();
+  });
+
   it("keeps a site the local file does not contain", async () => {
     const selection = await selectVcfRecords(
       [header, "8\t200\t.\tA\tG\t50\tPASS\tAF=1"].join("\n"),
@@ -237,6 +260,19 @@ describe("local gnomAD fallback", () => {
     );
     expect(selection.filtered.kept).toHaveLength(1);
     expect(selection.filtered.kept[0]?.populationAf).toBe("0");
+  });
+
+  it("looks up only missing frequencies and preserves existing population AF", async () => {
+    let requested: number[] = [];
+    const selection = await selectVcfRecords(
+      [header, "1\t100\t.\tA\tG\t50\tPASS\tgnomAD_AF=0.001", "1\t200\t.\tA\tG\t50\tPASS\t."].join("\n"),
+      "GRCh37", openFilters, null,
+      async sites => { requested = sites.map(site => site.position); return new Map([["1:100:A:G", 0.5], ["1:200:A:G", 0.002]]); },
+      new Set(), null
+    );
+    expect(requested).toEqual([200]);
+    expect(selection.filtered.kept.map(v => v.populationAf)).toEqual(["0.001", "0.002"]);
+    expect(selection.notes.join(" ")).toContain("GRCh37");
   });
 
   it("uses the VCF frequency and does not ask the local file", async () => {

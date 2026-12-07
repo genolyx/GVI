@@ -5,6 +5,7 @@ import os
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from .hgmd_reference import resolve_hgmd_path
 
 #: Directory holding ``app_v11.py`` and ``vc_engine/``.
 ENGINE_ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +47,7 @@ class WorkerSettings:
     data_root: str
     redis_url: str = ""
     ncbi_api_key: str = ""
+    hgmd_path: str = ""
     consulted_source_overrides: tuple[str, ...] = field(default=())
 
     @classmethod
@@ -81,6 +83,7 @@ class WorkerSettings:
             ),
             redis_url=os.environ.get("REDIS_URL", "").strip(),
             ncbi_api_key=os.environ.get("NCBI_API_KEY", "").strip(),
+            hgmd_path=resolve_hgmd_path(os.path.expanduser(os.environ.get("VC_DATA_ROOT", "~/Documents/Ploidy/VariantCurationData"))) if hgmd_enabled else HGMD_DISABLED_SENTINEL,
         )
 
     def apply_engine_env(self) -> None:
@@ -92,6 +95,8 @@ class WorkerSettings:
             os.environ.setdefault("NCBI_API_KEY", self.ncbi_api_key)
         if not self.hgmd_enabled:
             os.environ["VC_HGMD_PATH"] = HGMD_DISABLED_SENTINEL
+        elif self.hgmd_path:
+            os.environ["VC_HGMD_PATH"] = self.hgmd_path
         if not self.gemini_enabled:
             os.environ["VC_DISABLE_GEMINI"] = "1"
         elif self.api_url and self.worker_token:

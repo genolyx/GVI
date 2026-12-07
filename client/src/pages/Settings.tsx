@@ -32,7 +32,7 @@ function statusClass(status: string): string {
 export default function SettingsPage() {
   const { user, loading } = useAuth();
   const isAdmin = isPlatformAdminRole(user?.role);
-  const query = trpc.referenceData.status.useQuery(undefined, { enabled: isAdmin });
+  const query = trpc.referenceData.status.useQuery(undefined, { enabled: isAdmin, refetchInterval: query => query.state.data?.sources.some(source => source.status === "downloading") ? 15000 : false });
   const setGnomad = trpc.referenceData.setGnomadSource.useMutation({
     onSuccess: () => {
       void query.refetch();
@@ -40,6 +40,13 @@ export default function SettingsPage() {
     onError: error => {
       toast.error(error.message);
     },
+  });
+  const setHgmd = trpc.referenceData.setHgmdSource.useMutation({
+    onSuccess: () => {
+      void query.refetch();
+      toast.success("GXDB version saved. Classifiers finish their current variant, then reload the selected version.");
+    },
+    onError: error => toast.error(error.message),
   });
   const setClinvar = trpc.referenceData.setClinvarSource.useMutation({
     onSuccess: () => {
@@ -108,18 +115,26 @@ export default function SettingsPage() {
         <CardHeader>
           <CardTitle className="font-display text-base">Reference databases</CardTitle>
           <CardDescription className="text-xs">
-            Data root <span className="font-mono">{data.dataRoot}</span>. Germline and somatic sources that are live APIs do not have a local file. OMIM stays empty until a licensed copy is placed on the server.
+            Data root <span className="font-mono break-all">{data.dataRoot}</span>. Germline and somatic sources that are live APIs do not have a local file. OMIM stays empty until a licensed copy is placed on the server.
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <Table>
+          <Table className="table-fixed [&_th]:whitespace-normal [&_td]:whitespace-normal [&_th]:[overflow-wrap:anywhere] [&_td]:[overflow-wrap:anywhere] [&_td]:align-top">
+            <colgroup>
+              <col className="w-[18%]" />
+              <col className="w-[5%]" />
+              <col className="w-[23%]" />
+              <col className="w-[11%]" />
+              <col className="w-[23%]" />
+              <col className="w-[20%]" />
+            </colgroup>
             <TableHeader>
               <TableRow>
                 <TableHead>Data</TableHead>
                 <TableHead>Use</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead>Version</TableHead>
-                <TableHead>GVI usage</TableHead>
+                <TableHead>GVC uage</TableHead>
                 <TableHead>Location</TableHead>
               </TableRow>
             </TableHeader>
@@ -129,21 +144,22 @@ export default function SettingsPage() {
                   <TableCell className="font-medium">{source.name}</TableCell>
                   <TableCell className="font-mono text-xs">{source.track}</TableCell>
                   <TableCell>
-                    {source.choice && source.remoteChoice && source.remoteLabel ? (
+                    {(source.id === "hgmd" && source.localOptions?.length) || (source.choice && source.remoteChoice && source.remoteLabel) ? (
                       <Select
                         value={source.choice}
-                        disabled={source.id === "gnomad" ? setGnomad.isPending : setClinvar.isPending}
+                        disabled={source.id === "hgmd" ? setHgmd.isPending : source.id === "gnomad" ? setGnomad.isPending : setClinvar.isPending}
                         onValueChange={value => {
                           if (source.id === "gnomad" && (value === "myvariant" || value === "v3.1.2" || value === "v4.1")) {
                             setGnomad.mutate({ mode: value });
                           }
+                          if (source.id === "hgmd" && (value === "2025.4" || value === "2026.2")) setHgmd.mutate({ version: value });
                           if (source.id === "clinvar" && (value === "local" || value === "ncbi")) {
                             setClinvar.mutate({ mode: value });
                           }
                         }}
                       >
-                        <SelectTrigger size="sm" className="w-[15rem] text-xs" aria-label={`${source.name} source`}>
-                          <SelectValue />
+                        <SelectTrigger size="sm" className="w-full min-w-0 whitespace-normal text-xs data-[size=sm]:h-auto data-[size=sm]:min-h-8 *:data-[slot=select-value]:line-clamp-none *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:whitespace-normal" aria-label={`${source.name} source`}>
+                          <SelectValue placeholder="Select version" />
                         </SelectTrigger>
                         <SelectContent>
                           {source.localOptions ? (
@@ -157,16 +173,16 @@ export default function SettingsPage() {
                               {source.localVersion ? `Local file ${source.localVersion}` : "Local file"}
                             </SelectItem>
                           )}
-                          <SelectItem value={source.remoteChoice}>{source.remoteLabel}</SelectItem>
+                          {source.remoteChoice && source.remoteLabel && <SelectItem value={source.remoteChoice}>{source.remoteLabel}</SelectItem>}
                         </SelectContent>
                       </Select>
                     ) : (
-                      <Badge variant="outline" className={statusClass(source.status)}>{statusLabel[source.status] || source.status}</Badge>
+                      <Badge variant="outline" className={`max-w-full whitespace-normal [overflow-wrap:anywhere] ${statusClass(source.status)}`}>{statusLabel[source.status] || source.status}</Badge>
                     )}
                   </TableCell>
                   <TableCell className="text-xs">{source.version}</TableCell>
-                  <TableCell className="max-w-xs text-xs text-muted-foreground">{source.purpose}</TableCell>
-                  <TableCell className="max-w-xs font-mono text-[10px] text-muted-foreground">{source.location}</TableCell>
+                  <TableCell className="max-w-xs text-xs text-muted-foreground">{source.purpose}{source.referenceBuild && ["downloading", "missing", "license"].includes(source.status) && <p className="mt-1">{source.detail}</p>}</TableCell>
+                  <TableCell className="max-w-xs font-mono text-[10px] text-muted-foreground">{source.id === "hgmd" ? "-" : source.location}</TableCell>
                 </TableRow>
               ))}
             </TableBody>

@@ -16,7 +16,7 @@ import type { GermlinePanelContent } from "./germlinePanel";
 import { gnomadSiteKey, lookupLocalGnomad, type GnomadSite } from "./gnomadLocal";
 import { clinvarSignificanceForSites } from "./clinvarAllele";
 import { loadMajorLabBenignSites, submissionSummaryPath } from "./clinvarLabs";
-import { applyVcfFilters, dropAboveMaxAf, type FilterReason, type VcfFilters } from "./vcfFilter";
+import { applyVcfFilters, type FilterReason, type VcfFilters } from "./vcfFilter";
 
 export const vcfFilterSchema = z.object({
   hpo: z.string().max(4000).default(""),
@@ -62,7 +62,7 @@ export async function selectVcfRecords(
   referenceBuild: "GRCh37" | "GRCh38",
   filters: VcfFilterInput,
   panel?: GermlinePanelContent | null,
-  lookup: (sites: GnomadSite[]) => Promise<Map<string, number> | null> = lookupLocalGnomad,
+  lookup: (sites: GnomadSite[], referenceBuild?: "GRCh37" | "GRCh38") => Promise<Map<string, number> | null> = lookupLocalGnomad,
   majorLabBenign?: ReadonlySet<string>,
   /** Null leaves the VEP clinical significance in place. Omit to read the local ClinVar VCF. */
   clinvarBySite?: ReadonlyMap<string, string> | null
@@ -143,7 +143,11 @@ export async function selectVcfRecords(
         "Major-laboratory ClinVar submissions were not applied. submission_summary.txt.gz is not next to the ClinVar VCF.";
     }
   }
-  const filtered = applyVcfFilters(parsed, {
+  // Resolve population frequencies before any filter so the AF timeline and
+  // every retained/held record use the same build-specific lookup.
+  const afLookup = await fillMissingPopulationAf(parsed, filters.maxAf, referenceBuild, lookup);
+  const gnomadFilled = afLookup.filled > 0;
+  const selected = applyVcfFilters(parsed, {
     genes: hpoGenes,
     panelGenes,
     panelRegions: panel?.regions,
@@ -160,28 +164,12 @@ export async function selectVcfRecords(
     majorLabBenign: majorLabSites,
     secondaryFindings: filters.secondaryFindings,
   });
-  const gnomadFilled = await fillMissingPopulationAf(
-    [...filtered.kept, ...filtered.held.map(item => item.variant)],
-    filters.maxAf,
-    referenceBuild,
-    lookup
-  );
-  const selected = gnomadFilled
-    ? dropAboveMaxAf(filtered, filters.maxAf ?? 0, { track, inheritance })
-    : filtered;
-  const notes: string[] = [];
+  const notes: string[] = afLookup.note ? [afLookup.note] : [];
   if (clinvarNote) notes.push(clinvarNote);
   if (majorLabNote) notes.push(majorLabNote);
   if (genes && hpoGenes === null && parsed.length > 0) {
     notes.push(
       `HPO terms were not applied because none of the ${parsed.length.toLocaleString("en-US")} records include a gene symbol.`
-    );
-  }
-  if (filters.maxAf !== null && parsed.length > 0 && afFromInfoOnly === parsed.length) {
-    notes.push(
-      gnomadFilled
-        ? "This VCF has no gnomAD_AF or POP_AF. Missing frequencies were read from the local gnomAD file. INFO AF is the sample allele fraction and was not used."
-        : "Maximum allele frequency was not applied. This VCF has no gnomAD_AF or POP_AF, and INFO AF is the sample allele fraction."
     );
   }
   return {
@@ -220,21 +208,24 @@ async function fillMissingPopulationAf(
   variants: ParsedVariant[],
   maxAf: number | null,
   referenceBuild: "GRCh37" | "GRCh38",
-  lookup: (sites: GnomadSite[]) => Promise<Map<string, number> | null>
-): Promise<boolean> {
-  if (maxAf === null || referenceBuild !== "GRCh38") return false;
+  lookup: (sites: GnomadSite[], referenceBuild?: "GRCh37" | "GRCh38") => Promise<Map<string, number> | null>
+): Promise<{ filled: number; note: string | null }> {
+  if (maxAf === null) return { filled: 0, note: null };
   const missing = variants.filter(variant => variant.populationAf == null || variant.populationAf === "");
-  if (!missing.length) return false;
-  const frequencies = await lookup(missing);
-  if (!frequencies) return false;
-  let filled = false;
+  if (!missing.length) return { filled: 0, note: null };
+  const frequencies = await lookup(missing, referenceBuild);
+  let filled = 0;
   for (const variant of missing) {
-    const frequency = frequencies.get(gnomadSiteKey(variant));
-    if (frequency === undefined) continue;
+    const frequency = frequencies?.get(gnomadSiteKey(variant));
+    if (frequency === undefined || !Number.isFinite(frequency) || frequency < 0 || frequency > 1) continue;
     variant.populationAf = String(frequency);
-    filled = true;
+    filled++;
   }
-  return filled;
+  const unresolved = missing.length - filled;
+  const note = frequencies === null
+    ? `Local gnomAD lookup (${referenceBuild}) unavailable: ${missing.length.toLocaleString("en-US")} variants have no population AF. Their frequency is unknown and they were not excluded by the AF filter; existing VCF population frequencies were still applied.`
+    : `Missing frequencies were read from the local gnomAD file (${referenceBuild}): ${filled.toLocaleString("en-US")} of ${missing.length.toLocaleString("en-US")} variants resolved; ${unresolved.toLocaleString("en-US")} remain unknown. Existing VCF population frequencies were preserved. INFO AF was not used as a population frequency.`;
+  return { filled, note };
 }
 
 /** Drop the HPO gene filter when it cannot match, so an unannotated VCF is not emptied. */
